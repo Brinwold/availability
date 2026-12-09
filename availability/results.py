@@ -229,6 +229,7 @@ class ResultCache:
             self.store.prune(now)
         return True
 
+
 def memory_cache(ttl=None):
     """The service's adapter: process-local, lost on restart."""
     return ResultCache(MemoryStore(), ttl=ttl)
