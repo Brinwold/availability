@@ -24,7 +24,16 @@ $ python3 -m availability brinwold --tlds com,dev
     "pypi":   {"status": "free",  ...}
   },
   "controls_failed": [],
-  "tool": {"version": "1.0.0", "iana_bootstrap": {"age_hours": 0.0, "state": "refreshed"}}
+  "tool": {
+    "version": "1.1.0",
+    "iana_bootstrap": {"age_hours": 0.0, "state": "refreshed"},
+    "controls": {
+      "mode": "on-demand",
+      "asserted": 1, "from_cache": 0,
+      "tlds": {"com": {"status": "ok", "source": "live", "checked_at": "...", "age_hours": 0.0}},
+      "sweep": {"state": "fresh", "checked_at": "...", "age_hours": 3.2}
+    }
+  }
 }
 ```
 
@@ -36,8 +45,10 @@ $ python3 -m availability brinwold --tlds com,dev
 Library: `from availability import check_name; check_name("brinwold", ("com", "dev"))`.
 
 Exit codes: `0` the run completed — `unverified` and `error` verdicts are honest
-answers, not tool failures; `1` usage error (bad name or TLD); `2` a control
-failed, so the instruments are untrustworthy.
+answers, not tool failures, and so is a rate limit on a TLD you asked about;
+`1` usage error (bad name or TLD); `2` a control failed for a TLD this run was
+asked about, so the instruments for that TLD are untrustworthy. A control
+problem in an unrelated TLD never fails your query.
 
 ## Verdicts
 
@@ -51,19 +62,54 @@ Every source reports one of `free | taken | unverified | error`, with the exact
 - `unverified` when the TLD has no RDAP service in the IANA bootstrap
   (`.io`, `.co`, `.me` and friends today).
 - `error` when we asked and the registry failed: transport, timeout, 5xx/429,
-  403, or a body we cannot read. A failed check never reads as free.
+  403, or a body we cannot read. A failed check never reads as free. A 429 is
+  reported as `rate-limited (retry after Ns)` with the registry's own backoff.
 
 ## Controls
 
 `controls.json` maps 30 RDAP-backed TLDs to a seed domain known to be
-registered. **Every invocation asserts every seed**, plus one random 12-character
-domain on a checked TLD that must answer `404`. A seed that does not answer
-`200` means the registry is misbehaving: that TLD's verdicts become `error`,
-the TLD lands in `controls_failed` on stdout, a warning goes to stderr and the
-command exits `2`. A lying registry's "free" is worthless.
+registered. A control is asserted for a TLD when it is needed: the seed must
+answer `200`, and a random 12-character domain on that TLD must answer `404`.
+A seed that does not answer `200` means the registry is misbehaving: that TLD's
+verdicts become `error`, the TLD lands in `controls_failed` on stdout, a
+warning goes to stderr and the command exits `2`. A lying registry's "free" is
+worthless.
 
-If a run reports a control failure, refresh the seed for that TLD in
-`controls.json` (the domain may have expired) before trusting the run.
+Two things keep that honest without getting us banned (the v1 failure mode,
+[issue #3](https://github.com/Brinwold/availability/issues/3)):
+
+- **On demand, per TLD.** A run asserts the controls for the TLDs it was asked
+  about, not all 30. An assertion is cached for 24 h
+  (`~/.cache/availability/controls.json`), and the run reports what it used,
+  with the age: `tool.controls.tlds[<tld>]` says `source: live | cache` and
+  `age_hours`. A failure is cached for the same 24 h.
+- **Rate limits are respected.** A `429` (with the registry's `retry-after`)
+  is cached as `rate-limited` for exactly that window: that TLD's verdicts are
+  `error` with the reset time, and neither the control nor the name is probed
+  again until it lifts. That is an honest `error`, not a failed run, so the
+  exit code stays `0`.
+
+### Daily sweep
+
+The full 30-seed sweep is a scheduled job, not part of a normal run:
+
+```console
+$ python3 -m availability --sweep --compact
+{"sweep":{"checked_at":"2026-12-09T20:00:00Z","checked":30,...}}
+```
+
+It writes the result to the control cache and exits `2` only if a seed lies
+(a rate limit is recorded and reported, not a failure). One crontab line is
+enough; `--sweep` prints one JSON object and warnings on stderr:
+
+```cron
+17 4 * * * cd /path/to/availability && python3 -m availability --sweep --compact
+```
+
+A normal run reports the sweep's age in `tool.controls.sweep` and warns on
+stderr once it is more than 24 h old — a warning, never a failed query. If a
+run reports a control failure for a TLD you asked about, refresh the seed for
+that TLD in `controls.json` (the domain may have expired) before trusting it.
 
 ## Tests
 

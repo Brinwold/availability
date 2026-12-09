@@ -48,6 +48,30 @@ def _request(fetch, url):
         return fetch(url)
 
 
+def _retry_after(response):
+    """The registry's own backoff, in whole seconds, or None.
+
+    Only the delta-seconds form (``retry-after: 86129``) is meaningful for a
+    cache TTL; an HTTP-date is left to the caller's default.
+    """
+    raw = response.header("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def rate_limited(verdict):
+    """True when a failed probe was a registry refusing us, not a broken name."""
+    return verdict.get("status") == "error" and (
+        verdict.get("retry_after") is not None
+        or str(verdict.get("note", "")).startswith("rate-limited")
+    )
+
+
 def check_domain(name, tld, bootstrap, fetch=None):
     fetch = fetch or net.fetch
     tld = str(tld).lower().lstrip(".")
@@ -81,6 +105,15 @@ def check_domain(name, tld, bootstrap, fetch=None):
         except net.TransportError as exc:
             target_evidence, failure = target, f"transport error: {exc}"
             continue
+
+        if response.status == 429:
+            # A rate limit is the registry's answer about US, not about the name.
+            # Stop: the other endpoints belong to the same operator.
+            retry_after = _retry_after(response)
+            note = ("rate-limited (retry after %ss)" % retry_after
+                    if retry_after is not None else "rate-limited (retry after unknown)")
+            extra = {"retry_after": retry_after} if retry_after is not None else {}
+            return verdict("error", target, checked_at, note=note, **extra)
 
         if response.status == 200:
             try:

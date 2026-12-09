@@ -20,8 +20,8 @@ from . import rdap as _rdap
 from . import sources as _sources
 from .clock import utcnow
 
-__all__ = ["check_name", "__version__"]
-__version__ = "1.0.0"
+__all__ = ["check_name", "sweep_controls", "__version__"]
+__version__ = "1.1.0"
 
 LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -49,20 +49,36 @@ def normalise(name, tlds):
 
 
 def check_name(name, tlds=("com",)):
-    """Check one label across the four registries and return the verdict document."""
+    """Check one label across the four registries and return the verdict document.
+
+    Only the requested TLDs' controls are asserted (or read from the control
+    cache within TTL). A registry that is rate-limiting us is honoured: its
+    verdict is ``error`` with the retry window, and the name is not probed, so
+    repeat runs do not dig the hole deeper.
+    """
     label, clean_tlds = normalise(name, tlds)
     info = _bootstrap.load()
-    control_result = _controls.run_controls(info)
+    control_result = _controls.run_controls(info, clean_tlds)
 
     domain = {}
     for tld in clean_tlds:
         if not info.tlds:
             domain[tld] = _rdap.unavailable(info)
+        elif tld in control_result["rate_limited"]:
+            limited = control_result["rate_limited"][tld]
+            seconds = limited.get("retry_after")
+            domain[tld] = _rdap.verdict(
+                "error",
+                limited["evidence"],
+                note=(f"rate-limited (retry after {seconds}s); not probed until "
+                      f"{limited.get('retry_at')}"),
+                retry_after=seconds,
+            )
         elif tld in control_result["failed_tlds"]:
             domain[tld] = _rdap.verdict(
                 "error",
                 control_result["failed_tlds"][tld],
-                note="control failed for this TLD this run, so its verdict is untrusted",
+                note="control failed for this TLD, so its verdict is untrusted",
             )
         else:
             domain[tld] = _rdap.check_domain(label, tld, info)
@@ -80,10 +96,27 @@ def check_name(name, tlds=("com",)):
         "controls_failed": control_result["failed"],
         "tool": {
             "version": __version__,
-            "controls_checked": control_result["checked"],
             "iana_bootstrap": {
                 "age_hours": None if info.age_hours is None else round(info.age_hours, 2),
                 "state": info.state,
             },
+            "controls": {
+                "mode": "on-demand",
+                "ttl_hours": _controls.CONTROL_TTL_SECONDS / 3600.0,
+                "asserted": control_result["asserted"],
+                "from_cache": control_result["from_cache"],
+                "tlds": control_result["tlds"],
+                "sweep": control_result["sweep"],
+            },
         },
     }
+
+
+def sweep_controls():
+    """Assert every seed in ``controls.json`` and cache the result.
+
+    The daily job behind ``python3 -m availability --sweep``: one command a
+    cron line can run, so a normal check never has to be the thing that finds
+    out a registry is throttling us.
+    """
+    return _controls.sweep(_bootstrap.load())
