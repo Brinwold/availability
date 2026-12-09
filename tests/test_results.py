@@ -24,7 +24,7 @@ def doc(status="taken", domain_status=None, checked_at="2026-12-09T15:00:00Z"):
                      "checked_at": checked_at},
         },
         "controls_failed": [],
-        "tool": {"version": "1.1.0"},
+        "tool": {"version": "1.2.0"},
     }
 
 

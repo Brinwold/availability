@@ -18,9 +18,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-TIMEOUT = 10.0
+#: One request may not sit on a socket longer than this. Three seconds is
+#: ~10x the observed per-probe latency and fits inside the page's 4s budget,
+#: so a dead registry becomes an honest `error` verdict before the page closes.
+TIMEOUT = 3.0
 MAX_BODY = 4 * 1024 * 1024
-USER_AGENT = "availability/1.1 (+https://github.com/Brinwold/availability)"
+USER_AGENT = "availability/1.2 (+https://github.com/Brinwold/availability)"
 
 # The bootstrap override exists so a local stub server can inject registry
 # failures in tests; a cleartext http URL is only ever acceptable on loopback.

@@ -94,7 +94,7 @@ class ContractTests(CliCase):
         self.assertEqual(document["sources"]["npm"]["status"], "free")
         self.assertEqual(document["sources"]["pypi"]["status"], "free")
         self.assertEqual(document["controls_failed"], [])
-        self.assertEqual(document["tool"]["version"], "1.1.0")
+        self.assertEqual(document["tool"]["version"], "1.2.0")
         self.assertIn("state", document["tool"]["iana_bootstrap"])
         self.assertIn("age_hours", document["tool"]["iana_bootstrap"])
         control_tool = document["tool"]["controls"]
