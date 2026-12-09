@@ -124,6 +124,10 @@ def _fresh(entry, now):
 def _usable(entry, seed, now):
     if not entry or entry.get("seed") != seed:
         return None
+    if entry.get("status") not in ("ok", "failed", "rate-limited"):
+        return None
+    if not isinstance(entry.get("evidence"), str):
+        return None
     return _fresh(entry, now)
 
 

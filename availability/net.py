@@ -20,7 +20,7 @@ import urllib.request
 
 TIMEOUT = 10.0
 MAX_BODY = 4 * 1024 * 1024
-USER_AGENT = "availability/1.0 (+https://github.com/Brinwold/availability)"
+USER_AGENT = "availability/1.1 (+https://github.com/Brinwold/availability)"
 
 # The bootstrap override exists so a local stub server can inject registry
 # failures in tests; a cleartext http URL is only ever acceptable on loopback.

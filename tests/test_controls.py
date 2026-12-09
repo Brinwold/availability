@@ -108,6 +108,18 @@ class OnDemandTests(CacheCase):
         self.assertEqual(set(blob["tlds"]), {"com", "dev"})
         self.assertEqual(blob["tlds"]["com"]["status"], "ok")
 
+    def test_a_corrupt_cache_entry_is_ignored_and_re_asserted(self):
+        self.cache.parent.mkdir(parents=True, exist_ok=True)
+        self.cache.write_text(json.dumps({
+            "version": 1,
+            "tlds": {"com": {"seed": "google.com", "status": "nonsense"}},
+            "sweep": None,
+        }), encoding="utf-8")
+        result = controls.run_controls(boot(), ("com",), fetch=FakeFetch(seed_route),
+                                       controls=SEEDS, cache_path=self.cache, now=NOW)
+        self.assertEqual(result["asserted"], 1)
+        self.assertEqual(result["tlds"]["com"]["status"], "ok")
+
 
 class FailureTests(CacheCase):
     def test_a_seed_that_is_not_taken_fails_its_tld(self):

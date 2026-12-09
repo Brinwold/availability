@@ -8,7 +8,9 @@ website and no DNS records can still be REGISTERED. That trap is the reason
 this repo exists.
 
 v1 is a CLI and an importable library. Nothing is hosted. The spec is
-[issue #1](https://github.com/Brinwold/availability/issues/1).
+[issue #1](https://github.com/Brinwold/availability/issues/1); v1.1's control
+changes (cached per-TLD assertions, a daily sweep, honoured rate limits) are
+the spec correction on [issue #3](https://github.com/Brinwold/availability/issues/3).
 
 ## Usage
 
@@ -110,6 +112,8 @@ A normal run reports the sweep's age in `tool.controls.sweep` and warns on
 stderr once it is more than 24 h old — a warning, never a failed query. If a
 run reports a control failure for a TLD you asked about, refresh the seed for
 that TLD in `controls.json` (the domain may have expired) before trusting it.
+A failure is cached for 24 h like a pass; delete
+`~/.cache/availability/controls.json` to force a re-probe sooner.
 
 ## Tests
 
@@ -120,7 +124,8 @@ $ RUN_LIVE=1 python3 -m unittest discover -s tests   # hits the real registries
 
 The offline suite covers every verdict value, the bootstrap cache states
 (`cached`, `refreshed`, `stale`, `unavailable`), the 404-with-truncated-body
-case, the control failure path and the CLI contract. `RUN_LIVE=1` adds the
+case, the control paths (per-TLD scoping, the 24 h cache, cached failures,
+`retry-after` backoff, the sweep) and the CLI contract. `RUN_LIVE=1` adds the
 canonical regression names: `brinwald.com`, `cinderlab.com` and `brinwold.com`
 are registered with no useful DNS, so they must report `taken`.
 
