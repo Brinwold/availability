@@ -321,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         if retry is not None:
             raise HttpError(
                 429, "rate_limited",
-                f"{cost} name(s) cost {cost} token(s) and your bucket has fewer; "
+                f"this request costs {cost} token(s) and your bucket has too few; "
                 f"retry in {retry}s (limit: {self.app.settings.capacity} burst, "
                 f"{self.app.settings.refill_per_min}/min refill, per IP)",
                 headers={"Retry-After": str(retry)},
