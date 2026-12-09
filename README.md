@@ -29,7 +29,7 @@ $ python3 -m availability brinwold --tlds com,dev
   },
   "controls_failed": [],
   "tool": {
-    "version": "1.1.0",
+    "version": "1.2.0",
     "iana_bootstrap": {"age_hours": 0.0, "state": "refreshed"},
     "controls": {
       "mode": "on-demand",
@@ -57,7 +57,8 @@ problem in an unrelated TLD never fails your query.
 ## Verdicts
 
 Every source reports one of `free | taken | unverified | error`, with the exact
-`evidence` URL that produced it and a `checked_at` (ISO-8601 UTC):
+`evidence` URL that produced it and a `checked_at` (ISO-8601 UTC; `null` for
+`unverified`, because nothing was asked and there is no "when" to show):
 
 - `free` only ever comes from a registry's own `404`. Never from DNS, a
   website, or a failed request.
@@ -66,8 +67,13 @@ Every source reports one of `free | taken | unverified | error`, with the exact
 - `unverified` when the TLD has no RDAP service in the IANA bootstrap
   (`.io`, `.co`, `.me` and friends today).
 - `error` when we asked and the registry failed: transport, timeout, 5xx/429,
-  403, or a body we cannot read. A failed check never reads as free. A 429 is
-  reported as `rate-limited (retry after Ns)` with the registry's own backoff.
+  403, or a body we cannot read. A failed check never reads as free.
+
+An `error` also carries `reason`, a closed enum — `rate-limited` when a
+registry refused us, `upstream` for everything else — and `retry_after_s` (whole
+seconds) only when the registry itself supplied a wait. `note` stays the human
+half of the same verdict; the page picks its treatment from `reason`, never by
+string-matching the note.
 
 ## Controls
 
@@ -136,7 +142,7 @@ $ curl -s -X POST http://127.0.0.1:8080/check \
 | --- | --- |
 | `GET /check?name=X&tlds=com,dev` | one name; `tlds` optional (default `com`), at most 10 distinct |
 | `POST /check` | `{"names": [up to 10], "tlds": ["one", "shared", "list"]}` |
-| `GET /` | the page (static, in `webapp/static/`) |
+| `GET /` | the page: the bare form without `name`, the streamed result page with it |
 | `GET /healthz` | liveness; limit-exempt |
 
 The TLD list is capped at 10 distinct entries as well as the name list at 10:
@@ -158,12 +164,36 @@ rate-limited, `500` a bug in the service. Every error body is
 There is **no CORS** in v1: the page is same-origin, and letting any web page
 drive the API through its visitors' IPs is a decision to make deliberately.
 
+### The page
+
+`GET /?name=cinderlab&tlds=com,dev` is server-rendered and **streamed**, with
+no JavaScript on the page at all: the shell and the table header go out first,
+then one row per source as the engine resolves it, then a footer with the
+counts. The view is `webapp/page.py`; it renders documents the engine produced
+and decides nothing itself.
+
+- The engine (and so the page) waits **3 s** per source; the page budget is
+  **4 s** from the request. A source still in flight when it closes is rendered
+  as an `error` row saying `no answer within 4s` — a row is never silently
+  dropped, because a missing row reads as a pass.
+- Rows carry `data-state` from `free | taken | unverified | error |
+  rate-limited`. `rate-limited` is a treatment derived from an error's
+  `reason`, not a fifth verdict. `unverified` rows carry no timestamp.
+- An invalid name or TLD answers **`400` with the form and an alert**
+  (`role="alert"`), not the JSON error body — `curl` still gets the status.
+- Any URL carrying a name is `Cache-Control: no-store`: a cached `free` is a
+  false statement, not a saving. The engine's own 600 s results cache is
+  unaffected; it re-emits the original `checked_at`.
+- Every reflected value is HTML-escaped.
+
 ### Rate limit
 
 A per-IP token bucket: burst 20 names, refill 10 names a minute, **one token
-per name** (a `GET` costs 1, a 10-name batch costs 10). Over the limit you get
-`429` with `Retry-After: <seconds>` and the usual error document. `/healthz`
-and static files are exempt.
+per name** (a `GET` costs 1, a 10-name batch costs 10, the page costs 1 per
+name from the same bucket). Over the limit the JSON routes answer `429` with
+`Retry-After: <seconds>` and the usual error document; the page answers `429`
+with the banner page and the same header. `/healthz`, static files and the bare
+`GET /` form are exempt.
 
 `webapp/limits.py`. State is in memory on purpose: v1 is one instance, so a
 shared store would be a distributed answer to a single-process question. **A
@@ -178,13 +208,16 @@ is `AVAIL_MAX_CONCURRENT_CHECKS` (8). All are in `.env.example`.
 `ThreadingHTTPServer` with daemon threads and a 30 s socket timeout. A global
 `BoundedSemaphore` (default 8) guards **engine calls, not requests**: a batch
 handler fans its names into the pool and never holds a slot while it waits, so
-a saturated pool cannot deadlock behind itself. Bodies are capped at 64 KiB;
+a saturated pool cannot deadlock behind itself. The page holds one slot for its
+whole fan-out (which is one engine call, not one per row), and the engine fans a
+name across its sources on its own small pool. Bodies are capped at 64 KiB;
 `SIGTERM` shuts the server down cleanly so a redeploy does not wait on a hung
 handler.
 
 The results cache (`availability/results.py`, TTL 600 s) is in memory here: a
 repeat question is answered with the original document, its original
-`checked_at` and `cached: true`, without touching a registry.
+`checked_at` and `cached: true`, without touching a registry. `check_name` and
+the page's row iterator share it, and errors are never cached.
 
 ### Deploy
 
@@ -212,12 +245,15 @@ The offline suite covers every verdict value, the bootstrap cache states
 (`cached`, `refreshed`, `stale`, `unavailable`), the 404-with-truncated-body
 case, the control paths (per-TLD scoping, the 24 h cache, cached failures,
 `retry-after` backoff, the sweep), the results cache policy, the CLI contract,
-and the web service: routes, every 400/404/405/413/429 shape, the rate limiter,
-batch ordering and de-duplication, body caps, the concurrency model, and the
-no-fork test that asserts the service's answer **is** `check_name`'s document
-under the same stub. `RUN_LIVE=1` adds the canonical regression names:
-`brinwald.com`, `cinderlab.com` and `brinwold.com` are registered with no
-useful DNS, so they must report `taken`.
+the engine seams (`reason`/`retry_after_s`, `checked_at: null` for
+`unverified`, the 3 s transport timeout, per-source iteration), and the web
+service: routes, every 400/404/405/413/429 shape, the rate limiter, batch
+ordering and de-duplication, body caps, the concurrency model, the streamed
+page (dual-mode `GET /`, rows and their states, the 429 banner, the 4 s budget,
+escaping) and the no-fork tests that assert the service's and the page's
+answers **are** `check_name`'s document under the same stub. `RUN_LIVE=1` adds
+the canonical regression names: `brinwald.com`, `cinderlab.com` and
+`brinwold.com` are registered with no useful DNS, so they must report `taken`.
 
 ## Environment
 

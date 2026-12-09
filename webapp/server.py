@@ -10,17 +10,24 @@ Status code contract, which the plan pins:
 
 ===== ==============================================================
 200   an honest document -- including documents whose controls failed
-400   the caller's request was unusable (name, TLDs, body)
+400   the caller's request was unusable (name, TLDs, body); on the
+      HTML route that is a 400 page with the form and the alert
 404   no such route or static file
 405   right route, wrong method (``Allow`` header included)
 413   body over the 64 KiB cap
-429   rate-limited (``Retry-After`` means seconds)
+429   rate-limited (``Retry-After`` means seconds); the HTML route
+      answers the §5.4 banner page at this status, not 200
 500   a bug in this process; never a verdict
 ===== ==============================================================
 
 Every error body is ``{"error": {"code": ..., "message": ...}}``. There is no
 CORS in v1: the page is same-origin and a public API that any web page can
 drive through a visitor's IP is a decision, not a convenience.
+
+``GET /`` is dual-mode (§8 ruling A): no ``name`` parameter is the bare form,
+exempt from the rate limit like any other static file; a ``name`` parameter is
+the server-rendered, streamed result page from §6A, charged one token per name
+from the same bucket as ``/check``.
 """
 
 from __future__ import annotations
@@ -28,6 +35,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import queue
 import socket
 import sys
 import threading
@@ -38,8 +46,10 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from availability import __version__, check_name, normalise
+from availability import (__version__, check_name, iter_checks, normalise,
+                          source_keys)
 
+from . import page
 from .limits import RateLimiter
 
 #: A 10-name JSON body is under 1 KiB; 64 KiB is already absurd.
@@ -56,6 +66,11 @@ MAX_TLDS = 10
 
 #: Plan: a handler may not sit on a socket longer than this.
 SOCKET_TIMEOUT = 30.0
+
+#: §6A: the page owns the last word. With the engine's 3s per-probe timeout an
+#: in-flight source becomes an honest `error` verdict before this closes, so a
+#: late row is never fabricated -- but a row is never silently missing either.
+PAGE_BUDGET = 4.0
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -131,11 +146,14 @@ class App:
     """Everything a request needs, built once: engine, cache, limits, pool."""
 
     def __init__(self, settings=None, engine=None, cache=None, limiter=None,
-                 clock=time.monotonic):
+                 iterator=None, clock=time.monotonic):
         from availability import results as results_module
 
         self.settings = settings or Settings.from_env()
         self.engine = engine if engine is not None else check_name
+        # The page's row-by-row seam. It is the same engine: `iter_checks`
+        # yields the very per-source documents `check_name` puts in a document.
+        self.iterator = iterator if iterator is not None else iter_checks
         self.cache = cache if cache is not None else results_module.memory_cache()
         self.limiter = limiter if limiter is not None else RateLimiter(
             capacity=self.settings.capacity,
@@ -162,6 +180,16 @@ class App:
             return []
         futures = [self._pool.submit(self.check_one, label, tlds) for label in labels]
         return [future.result() for future in futures]
+
+    def stream(self, label, tlds):
+        """Row-by-row verdicts for the page, under one semaphore slot.
+
+        The slot is held for the whole fan-out, which is one engine call, not
+        one per row: the page never acquires a second slot while holding this
+        one.
+        """
+        with self.semaphore:
+            yield from self.iterator(label, tuple(tlds), cache=self.cache)
 
     def close(self):
         self._pool.shutdown(wait=False)
@@ -208,6 +236,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         self._body_consumed = False
+        self._streaming = False
         try:
             self._route(method)
         except HttpError as exc:
@@ -223,6 +252,11 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception:  # a bug here, never a verdict about a name
             traceback.print_exc(file=sys.stderr)
+            if self._streaming:
+                # The status line and part of the body are already on the
+                # wire: there is no honest 500 left to send, only a close.
+                self.close_connection = True
+                return
             self._send_json(500, error_body("internal_error",
                                             "the service hit an internal error"))
 
@@ -239,6 +273,9 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 return self._post_check()
             return self._method_not_allowed("GET, POST")
+        if route == "/" and _has_name(query):
+            # §8 ruling A: the front page is dual-mode, not a third route.
+            return self._require(method, "GET", lambda: self._page(query))
         if method == "GET":
             return self._static(route)
         if _static_target(route)[1] is not None:
@@ -301,6 +338,70 @@ class Handler(BaseHTTPRequestHandler):
         self._charge(self._client_ip(), len(labels))
         documents = self._run(lambda: self.app.check_many(labels, clean_tlds))
         self._send_json(200, {"results": documents})
+
+    # -- the page: §6A, streamed, zero JS --------------------------------
+
+    def _page(self, query):
+        params = urllib.parse.parse_qs(query, keep_blank_values=True)
+        raw_name = params.get("name", [""])[0]
+        tlds = _split_tlds(",".join(params.get("tlds", ["com"])))
+        try:
+            _check_tld_count(tlds)
+            label, clean_tlds = normalise(raw_name, tlds)
+        except HttpError as exc:  # too many TLDs: still a page, not JSON
+            return self._page_notice(400, exc.message, about_tlds=True)
+        except ValueError as exc:  # §5.4: 400 with the form and the alert
+            return self._page_notice(400, str(exc))
+
+        # One token per name from the same bucket as /check: the HTML route is
+        # not a way around the limit.
+        retry = self.app.limiter.take(self._client_ip(), 1)
+        if retry is not None:
+            return self._page_limited(label, retry)
+        self._stream_result(label, clean_tlds)
+
+    def _page_notice(self, status, message, about_tlds=None):
+        if about_tlds is None:
+            about_tlds = message.startswith(("invalid TLD", "no TLDs"))
+        prefix = "Not a TLD we can check: " if about_tlds else "Not a name we can check: "
+        self._send_html(status, page.notice_page(prefix + message))
+
+    def _page_limited(self, label, retry):
+        retry = max(1, int(retry))
+        self._send_html(429, page.limited_page(label, retry),
+                        extra={"Retry-After": str(retry)})
+
+    def _stream_result(self, label, clean_tlds):
+        """Send the shell, one row per source as it resolves, then the counts."""
+        keys = source_keys(clean_tlds)
+        started = time.monotonic()
+        seen, verdicts, failure = [], [], None
+
+        self._begin_stream()
+        self._chunk(page.head(f"{label} — Brinwold"))
+        # The form goes out with the shell: the reader can see where they are
+        # before the first registry answers.
+        self._chunk(page.form_html(name=label, tlds=",".join(clean_tlds)))
+        self._chunk(page.table_open(label, len(keys)))
+        try:
+            for key, verdict in _rows_in_budget(self.app.stream(label, clean_tlds),
+                                                PAGE_BUDGET):
+                seen.append(key)
+                verdicts.append(verdict)
+                self._chunk(page.row_html(key, verdict))
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            raise  # the reader left; _dispatch closes the connection
+        except Exception:
+            # A bug mid-stream: the rows already sent are real answers, and the
+            # rest are honestly unresolved rather than silently missing.
+            traceback.print_exc(file=sys.stderr)
+            failure = "we could not finish this check"
+        for key in keys:
+            if key not in seen:
+                self._chunk(page.unresolved_row(key, failure or page.TIMEOUT_NOTE))
+        self._chunk(page.table_close(verdicts, time.monotonic() - started, len(keys)))
+        self._chunk(page.tail())
+        self._end_stream()
 
     # -- helpers -----------------------------------------------------------
 
@@ -372,6 +473,41 @@ class Handler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, ValueError):
             raise HttpError(400, "malformed_body", "the body is not valid JSON") from None
 
+    def _begin_stream(self):
+        """Start a chunked HTML response: no length known in advance, by design."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self._streaming = True
+
+    def _chunk(self, text):
+        data = text.encode("utf-8")
+        if not data:
+            return
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_stream(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+        self._streaming = False
+
+    def _send_html(self, status, text, extra=None):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
     def _method_not_allowed(self, allow):
         raise HttpError(405, "method_not_allowed",
                         f"{self.command} is not allowed here; use {allow}",
@@ -425,6 +561,48 @@ def _check_tld_count(tlds):
         raise HttpError(400, "too_many_tlds",
                         f"at most {MAX_TLDS} distinct TLDs per request "
                         f"(got {len(distinct)})")
+
+
+def _has_name(query):
+    """`GET /` is dual-mode: the presence of `name` makes it the result page."""
+    return "name" in urllib.parse.parse_qs(query, keep_blank_values=True)
+
+
+def _rows_in_budget(iterator, budget):
+    """Yield the engine's rows as they resolve, and stop when the budget is up.
+
+    The iterator runs in its own thread so a stuck source cannot hold the
+    response open past the page budget: the caller closes the table with
+    honest unresolved rows instead of a silently missing one.
+    """
+    box = queue.Queue()
+    done = object()
+
+    def produce():
+        try:
+            for row in iterator:
+                box.put(row)
+        except BaseException as exc:  # surfaced in the requesting thread
+            box.put((None, exc))
+        finally:
+            box.put(done)
+
+    threading.Thread(target=produce, name="availability-page", daemon=True).start()
+    deadline = time.monotonic() + budget
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            item = box.get(timeout=remaining)
+        except queue.Empty:
+            return
+        if item is done:
+            return
+        key, value = item
+        if key is None:
+            raise value
+        yield key, value
 
 
 def _static_target(route):

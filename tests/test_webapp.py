@@ -14,6 +14,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -22,8 +23,9 @@ import unittest
 from unittest import mock
 
 import availability
-from availability import check_name, net, rdap as rdap_module
+from availability import check_name, iter_checks, net, rdap as rdap_module
 from availability import results, sources as sources_module
+from webapp import page as page_module
 from webapp import server as webapp
 from webapp.limits import RateLimiter
 from support import (BOOTSTRAP_URL, FakeFetch, bootstrap_payload, domain_body,
@@ -31,6 +33,9 @@ from support import (BOOTSTRAP_URL, FakeFetch, bootstrap_payload, domain_body,
 
 RDAP = "https://rdap.verisign.com/com/v1/"
 CHECKED_AT = "2026-12-09T15:00:00Z"
+
+#: ``<tr data-state="taken">`` ... ``<th scope="row">.com</th>``
+ROW = re.compile(r'<tr data-state="([a-z-]+)">\s*<th scope="row">([^<]+)</th>')
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +130,23 @@ class ServerCase(unittest.TestCase):
         self.calls.append((name, tuple(tlds)))
         return document(name, tuple(tlds))
 
-    def start(self, engine=None, capacity=None, refill=None, concurrent=None):
+    def iterator_for(self, engine):
+        """The page's seam, backed by the same stub the JSON routes use."""
+        def iterator(name, tlds, cache=None, document=None):
+            return self.rows_for(engine, name, tlds, cache, document)
+        return iterator
+
+    def rows_for(self, engine, name, tlds, cache=None, document=None):
+        doc = engine(name, tlds, cache=cache)
+        if document is not None:
+            document.update(doc)
+        for key in availability.source_keys(tuple(tlds)):
+            yield key, (doc["sources"]["domain"][key[1]] if isinstance(key, tuple)
+                        else doc["sources"][key])
+
+    def start(self, engine=None, capacity=None, refill=None, concurrent=None,
+              iterator=None):
+        engine = engine or self.engine
         settings = webapp.Settings(
             port=0,
             host="127.0.0.1",
@@ -134,7 +155,8 @@ class ServerCase(unittest.TestCase):
             max_concurrent_checks=self.CONCURRENT if concurrent is None else concurrent,
         )
         self.app = webapp.App(settings=settings,
-                              engine=engine or self.engine,
+                              engine=engine,
+                              iterator=iterator or self.iterator_for(engine),
                               clock=self.clock)
         self.server = webapp.make_server(self.app)
         self.port = self.server.server_address[1]
@@ -204,6 +226,14 @@ class ServerCase(unittest.TestCase):
                             raw.read())
         finally:
             conn.close()
+
+
+def row_block(body, label):
+    """The HTML of one verdict row, or None: rows are keyed by their own word."""
+    for block in body.split('<tr data-state="')[1:]:
+        if f'<th scope="row">{label}</th>' in block:
+            return block
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -620,6 +650,228 @@ class NoForkTests(ServerCase):
         self.assertTrue(single_doc.pop("cached"))
         single_doc.pop("cache")
         self.assertEqual(single_doc, first)
+
+
+# ---------------------------------------------------------------------------
+# The page (§6A): GET / is dual-mode, streamed, and zero-JS
+
+
+class PageTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def rows(self, body):
+        return {label: state for state, label in ROW.findall(body)}
+
+    # -- the bare form -----------------------------------------------------
+
+    def test_the_bare_page_is_a_form_with_no_script(self):
+        response = self.get("/")
+        self.assertEqual(response.status, 200)
+        body = response.body.decode()
+        self.assertIn("<form", body)
+        self.assertIn('name="name"', body)
+        self.assertNotIn("<script", body.lower())
+        self.assertEqual(self.calls, [])
+
+    def test_the_bare_page_is_rate_exempt(self):
+        self.start(capacity=1)
+        for _ in range(5):
+            self.assertEqual(self.get("/").status, 200)
+
+    # -- the result page ---------------------------------------------------
+
+    def test_a_name_in_the_url_is_the_streamed_result_page(self):
+        response = self.get("/?name=brinwold&tlds=com,dev")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.header("content-type"), "text/html; charset=utf-8")
+        self.assertEqual(response.header("transfer-encoding"), "chunked")
+        self.assertEqual(response.header("cache-control"), "no-store")
+        body = response.body.decode()
+        self.assertNotIn("<script", body.lower())
+        self.assertEqual(self.rows(body),
+                         {".com": "taken", ".dev": "taken",
+                          "GitHub": "taken", "npm": "taken", "PyPI": "taken"})
+        self.assertEqual(self.calls, [("brinwold", ("com", "dev"))])
+        self.assertIn("5 sources:", body)
+
+    def test_the_page_asks_the_engine_one_question(self):
+        page = self.get("/?name=brinwold&tlds=com")
+        api = self.get("/check?name=brinwold&tlds=com")
+        self.assertEqual(api.status, 200)
+        self.assertEqual(set(self.rows(page.body.decode())),
+                         {".com", "GitHub", "npm", "PyPI"})
+
+    def test_an_unverified_row_carries_no_time(self):
+        def engine(name, tlds, cache=None):
+            doc = document(name, ("com",), status="taken")
+            doc["sources"]["domain"]["dev"] = {
+                "status": "unverified",
+                "evidence": "https://data.iana.org/rdap/dns.json",
+                "checked_at": None,
+                "note": "TLD has no RDAP service in the IANA bootstrap",
+            }
+            return doc
+
+        self.start(engine=engine)
+        body = self.get("/?name=brinwold&tlds=com,dev").body.decode()
+        row = row_block(body, ".dev")
+        self.assertIsNotNone(row)
+        self.assertIn("unverified", row)
+        self.assertNotIn("<time", row)
+        self.assertNotIn("UTC", row)
+        self.assertIn("1 not checked", body)  # counted, never called free
+
+    def test_an_error_with_a_reason_renders_as_rate_limited(self):
+        def engine(name, tlds, cache=None):
+            doc = document(name, tlds, status="taken")
+            doc["sources"]["npm"] = {
+                "status": "error", "evidence": "https://registry.npmjs.org/x",
+                "checked_at": CHECKED_AT, "reason": "rate-limited",
+                "retry_after_s": 2830, "note": "rate-limited (retry after 2830s)",
+            }
+            return doc
+
+        self.start(engine=engine)
+        body = self.get("/?name=brinwold&tlds=com").body.decode()
+        row = row_block(body, "npm")
+        self.assertTrue(row.startswith("rate-limited"))
+        self.assertIn("registry said retry after 47m", row)
+        self.assertNotIn("free", row.lower())
+
+    # -- usage errors ------------------------------------------------------
+
+    def test_an_invalid_name_is_400_with_the_form_and_the_alert(self):
+        response = self.get("/?name=b%24d")
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.header("content-type"), "text/html; charset=utf-8")
+        body = response.body.decode()
+        self.assertIn('role="alert"', body)
+        self.assertIn("Not a name we can check:", body)
+        self.assertIn("<form", body)
+        self.assertEqual(self.calls, [])
+
+    def test_a_dotted_name_gets_the_label_alone_hint(self):
+        response = self.get("/?name=brinwold.com")
+        self.assertEqual(response.status, 400)
+        self.assertIn("Not a name we can check:", response.body.decode())
+
+    def test_an_empty_name_is_a_400_page(self):
+        self.assertEqual(self.get("/?name=").status, 400)
+        self.assertEqual(self.calls, [])
+
+    def test_an_invalid_name_costs_no_token(self):
+        self.start(capacity=1)
+        self.assertEqual(self.get("/?name=b%24d").status, 400)
+        self.assertEqual(self.get("/?name=brinwold").status, 200)
+
+    def test_an_invalid_tld_on_the_page_is_a_400_page(self):
+        response = self.get("/?name=brinwold&tlds=c0m%21")
+        self.assertEqual(response.status, 400)
+        self.assertIn("Not a TLD we can check:", response.body.decode())
+
+    def test_too_many_tlds_on_the_page_is_a_400_page_not_json(self):
+        many = ",".join(f"tld{i}" for i in range(11))
+        response = self.get(f"/?name=brinwold&tlds={many}")
+        self.assertEqual(response.status, 400)
+        self.assertIn("text/html", response.header("content-type"))
+        self.assertIn("Not a TLD we can check:", response.body.decode())
+
+    def test_reflected_values_are_escaped(self):
+        response = self.get("/?name=brinwold&tlds=%3Cscript%3Ealert(1)%3C%2Fscript%3E")
+        self.assertEqual(response.status, 400)
+        body = response.body.decode()
+        self.assertNotIn("<script", body.lower())
+        self.assertIn("&lt;script&gt;", body)
+
+    # -- our own 429 -------------------------------------------------------
+
+    def test_the_page_shares_the_bucket_with_check(self):
+        self.start(capacity=2)
+        self.assertEqual(self.get("/?name=one").status, 200)
+        self.assertEqual(self.get("/check?name=two").status, 200)
+        response = self.get("/?name=three")
+        self.assertEqual(response.status, 429)
+        self.assertIn('data-state="rate-limited"', response.body.decode())
+
+    def test_posting_to_the_page_is_405_with_allow(self):
+        response = self.request("POST", "/?name=brinwold", body=b"{}",
+                                headers={"Content-Length": "2"})
+        self.assertEqual(response.status, 405)
+        self.assertEqual(response.header("allow"), "GET")
+
+    def test_the_429_page_is_a_banner_with_a_real_retry(self):
+        self.start(capacity=1)
+        self.assertEqual(self.get("/?name=brinwold").status, 200)
+        response = self.get("/?name=brinwold")
+        self.assertEqual(response.status, 429)
+        self.assertGreaterEqual(int(response.header("retry-after")), 1)
+        body = response.body.decode()
+        self.assertIn('data-state="rate-limited"', body)
+        self.assertIn("Nothing was checked for brinwold", body)
+        self.assertIn("that is not a free answer", body)
+        self.assertIn("<form", body)
+        self.assertEqual(body.count("<tr data-state"), 0)  # nothing is claimed
+        self.assertEqual(self.get("/healthz").status, 200)
+        self.assertEqual(self.get("/").status, 200)
+
+    def test_a_long_retry_reads_as_a_clock_time(self):
+        page = page_module.limited_page("brinwold", 7200).lower()
+        self.assertIn("try again after", page)
+        self.assertIn("utc", page)
+
+    # -- the budget --------------------------------------------------------
+
+    def test_a_stuck_source_closes_the_page_with_an_honest_row(self):
+        def slow(name, tlds, cache=None, document=None):
+            yield ("domain", "com"), {"status": "free", "checked_at": CHECKED_AT,
+                                      "evidence": "https://rdap.example/brinwold.com"}
+            time.sleep(3)
+            yield "github", {"status": "free", "checked_at": CHECKED_AT,
+                             "evidence": "https://api.github.com/users/brinwold"}
+
+        self.start(iterator=slow)
+        with mock.patch.object(webapp, "PAGE_BUDGET", 0.3):
+            started = time.monotonic()
+            response = self.get("/?name=brinwold&tlds=com")
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(response.status, 200)
+        self.assertLess(elapsed, 2.5)
+        body = response.body.decode()
+        rows = self.rows(body)
+        self.assertEqual(set(rows), {".com", "GitHub", "npm", "PyPI"})  # no row dropped
+        self.assertEqual(rows[".com"], "free")
+        self.assertEqual(rows["npm"], "error")
+        self.assertIn("no answer within 4s", body)
+
+
+class PageNoForkTests(ServerCase):
+    """The page cannot hold a second set of rules either."""
+
+    def test_every_row_is_the_engines_own_verdict(self):
+        self.start(engine=check_name, iterator=iter_checks)
+        with mock.patch.object(net, "fetch", FakeFetch(route_ok)), \
+                mock.patch.object(availability, "utcnow", lambda: CHECKED_AT), \
+                mock.patch.object(rdap_module, "utcnow", lambda: CHECKED_AT), \
+                mock.patch.object(sources_module, "utcnow", lambda: CHECKED_AT):
+            check_name("warm", ("com",))
+            document = check_name("brinwold", ("com",))
+            response = self.get("/?name=brinwold&tlds=com")
+
+        self.assertEqual(response.status, 200)
+        body = response.body.decode()
+        expected = {".com": document["sources"]["domain"]["com"],
+                    "GitHub": document["sources"]["github"],
+                    "npm": document["sources"]["npm"],
+                    "PyPI": document["sources"]["pypi"]}
+        self.assertEqual(len(expected), 4)
+        for label, verdict in expected.items():
+            block = row_block(body, label)
+            self.assertIsNotNone(block, label)
+            self.assertEqual(block.split('"', 1)[0], page_module.state_of(verdict), label)
+            self.assertIn(verdict["evidence"], block, label)
 
 
 if __name__ == "__main__":
