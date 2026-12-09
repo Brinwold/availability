@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -97,7 +98,9 @@ def save_cache(cache, path=None):
                "sweep": cache.get("sweep")}
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
+        # A per-thread temp name: the service runs this from several request
+        # threads at once, and two writers on one tmp file could interleave.
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
         os.replace(tmp, path)

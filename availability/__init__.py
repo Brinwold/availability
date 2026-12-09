@@ -48,15 +48,25 @@ def normalise(name, tlds):
     return label, tuple(cleaned)
 
 
-def check_name(name, tlds=("com",)):
+def check_name(name, tlds=("com",), cache=None):
     """Check one label across the four registries and return the verdict document.
 
     Only the requested TLDs' controls are asserted (or read from the control
     cache within TTL). A registry that is rate-limiting us is honoured: its
     verdict is ``error`` with the retry window, and the name is not probed, so
     repeat runs do not dig the hole deeper.
+
+    ``cache`` is an optional :class:`availability.results.ResultCache`: when one
+    is passed, a recent document for the same label and TLD list is returned
+    with its original ``checked_at`` and ``cached: true``, instead of asking the
+    registries again. Documents containing an ``error`` are never served from
+    it.
     """
     label, clean_tlds = normalise(name, tlds)
+    if cache is not None:
+        cached = cache.get(label, clean_tlds)
+        if cached is not None:
+            return cached
     info = _bootstrap.load()
     control_result = _controls.run_controls(info, clean_tlds)
 
@@ -84,7 +94,7 @@ def check_name(name, tlds=("com",)):
             domain[tld] = _rdap.check_domain(label, tld, info)
 
     flat = _sources.check_sources(label)
-    return {
+    document = {
         "name": label,
         "checked_at": utcnow(),
         "sources": {
@@ -110,6 +120,9 @@ def check_name(name, tlds=("com",)):
             },
         },
     }
+    if cache is not None:
+        cache.put(label, clean_tlds, document)
+    return document
 
 
 def sweep_controls():

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>availability — is this name free?</title>
+<!--
+  PLACEHOLDER PAGE. Vera owns this file and its spec (issue #5); this is the
+  smallest page that proves the API works end to end and renders a document
+  without softening it. Replace it wholesale when the spec lands.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1rem; }
+  form { display: flex; gap: .5rem; flex-wrap: wrap; margin: 1.5rem 0; }
+  input[type=text] { flex: 1 1 14rem; padding: .5rem .6rem; font: inherit; }
+  input[type=text], button { border: 1px solid #8888; border-radius: 6px; background: transparent; color: inherit; }
+  button { padding: .5rem 1rem; cursor: pointer; }
+  ul { list-style: none; padding: 0; }
+  li { border-top: 1px solid #8884; padding: .75rem 0; }
+  .row { display: flex; gap: .75rem; align-items: baseline; flex-wrap: wrap; }
+  .status { font-weight: 600; font-variant: small-caps; }
+  .free { color: #0a7d32; } .taken { color: #b0302f; }
+  .unverified { color: #8a6a00; } .error { color: #6b4c9a; }
+  .label { font-family: ui-monospace, monospace; }
+  .meta { color: #888; font-size: .85rem; }
+  .note { color: #888; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<h1>availability</h1>
+<p>Is a name free? Verdicts come from the registry that owns the name, never from a guess.
+   <span class="meta">free = the registry answered "no such domain"; taken = it answered with the registration; error = we could not get an honest answer.</span></p>
+
+<form id="check">
+  <input id="name" name="name" type="text" placeholder="brinwold" autocomplete="off" required>
+  <input id="tlds" name="tlds" type="text" placeholder="com,dev" value="com" aria-label="TLDs, comma separated">
+  <button type="submit">Check</button>
+</form>
+
+<p id="message" class="note" role="status"></p>
+<ul id="results"></ul>
+
+<script>
+const form = document.getElementById("check");
+const message = document.getElementById("message");
+const results = document.getElementById("results");
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderName(label, document) {
+  const item = el("li");
+  const row = el("div", "row");
+  row.append(el("span", "label", document.name));
+  for (const [tld, verdict] of Object.entries(document.sources.domain)) {
+    const chip = el("span", "status " + verdict.status);
+    chip.textContent = `.${tld} ${verdict.status}`;
+    row.append(chip);
+  }
+  item.append(row);
+
+  for (const source of ["github", "npm", "pypi"]) {
+    const verdict = document.sources[source];
+    const line = el("div", "row meta");
+    const chip = el("span", "status " + verdict.status, `${source} ${verdict.status}`);
+    const link = el("a", "", verdict.evidence);
+    link.href = verdict.evidence;
+    link.rel = "noreferrer noopener";
+    line.append(chip, link);
+    item.append(line);
+  }
+  if (document.cached) item.append(el("div", "meta", "served from cache; checked at " + document.checked_at));
+  if (document.controls_failed && document.controls_failed.length) {
+    item.append(el("div", "note", "A control failed for a TLD in this answer, so its verdict is error, not free."));
+  }
+  return item;
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  results.replaceChildren();
+  message.textContent = "Checking…";
+  const name = document.getElementById("name").value.trim();
+  const tlds = document.getElementById("tlds").value.trim() || "com";
+  try {
+    const response = await fetch(`/check?name=${encodeURIComponent(name)}&tlds=${encodeURIComponent(tlds)}`);
+    const payload = await response.json();
+    if (!response.ok) {
+      message.textContent = `${response.status}: ${payload.error.message}` + (response.headers.get("Retry-After") ? ` (retry in ${response.headers.get("Retry-After")}s)` : "");
+      return;
+    }
+    message.textContent = `checked at ${payload.checked_at}`;
+    results.append(renderName(payload.name, payload));
+  } catch (error) {
+    message.textContent = "The request failed: " + error.message;
+  }
+});
+</script>
+</body>
+</html>

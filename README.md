@@ -7,10 +7,12 @@ no inference: the registry is the only source of truth, and a name with no
 website and no DNS records can still be REGISTERED. That trap is the reason
 this repo exists.
 
-v1 is a CLI and an importable library. Nothing is hosted. The spec is
+v1 is a CLI and an importable library. v1.1 adds the per-TLD control cache and
+the web service (`python3 -m webapp`). The spec is
 [issue #1](https://github.com/Brinwold/availability/issues/1); v1.1's control
 changes (cached per-TLD assertions, a daily sweep, honoured rate limits) are
-the spec correction on [issue #3](https://github.com/Brinwold/availability/issues/3).
+the spec correction on [issue #3](https://github.com/Brinwold/availability/issues/3);
+the service's shape is the [plan on issue #5](https://github.com/Brinwold/availability/issues/5).
 
 ## Usage
 
@@ -115,24 +117,116 @@ that TLD in `controls.json` (the domain may have expired) before trusting it.
 A failure is cached for 24 h like a pass; delete
 `~/.cache/availability/controls.json` to force a re-probe sooner.
 
+## Web service
+
+The service is a thin stdlib wrapper: `webapp` imports `check_name` from this
+package and serves it. There is no second implementation of any verdict rule.
+
+```console
+$ PORT=8080 python3 -m webapp
+$ curl -s 'http://127.0.0.1:8080/check?name=brinwold&tlds=com'
+$ curl -s -X POST http://127.0.0.1:8080/check \
+       -H 'content-type: application/json' \
+       -d '{"names":["alpha","beta"],"tlds":["com","dev"]}'
+```
+
+### API
+
+| Route | What it does |
+| --- | --- |
+| `GET /check?name=X&tlds=com,dev` | one name; `tlds` optional (default `com`), at most 10 distinct |
+| `POST /check` | `{"names": [up to 10], "tlds": ["one", "shared", "list"]}` |
+| `GET /` | the page (static, in `webapp/static/`) |
+| `GET /healthz` | liveness; limit-exempt |
+
+The TLD list is capped at 10 distinct entries as well as the name list at 10:
+the token price is per name, so an uncapped TLD list would be one token and a
+thousand registry probes.
+
+`GET /check` answers with the CLI's verdict document verbatim. `POST /check`
+answers `{"results": [documents in input order]}`; duplicate names collapse to
+one document, and every document is identical to the same name's `GET`.
+
+Status codes: **`200` is an honest answer** — the verdicts inside it carry
+their own `free | taken | unverified | error`, and a failing control for one TLD
+lives inside the document, never as a 5xx. `400` the request was unusable
+(invalid name or TLD, more than 10 names, malformed body), `404` unknown route
+or static file, `405` right route wrong method, `413` body over 64 KiB, `429`
+rate-limited, `500` a bug in the service. Every error body is
+`{"error": {"code": "...", "message": "..."}}`.
+
+There is **no CORS** in v1: the page is same-origin, and letting any web page
+drive the API through its visitors' IPs is a decision to make deliberately.
+
+### Rate limit
+
+A per-IP token bucket: burst 20 names, refill 10 names a minute, **one token
+per name** (a `GET` costs 1, a 10-name batch costs 10). Over the limit you get
+`429` with `Retry-After: <seconds>` and the usual error document. `/healthz`
+and static files are exempt.
+
+`webapp/limits.py`. State is in memory on purpose: v1 is one instance, so a
+shared store would be a distributed answer to a single-process question. **A
+restart resets every bucket** — acceptable, because the limit protects the
+registries rather than anything of ours.
+
+Knobs: `AVAIL_RATE_CAPACITY` (20), `AVAIL_RATE_REFILL_PER_MIN` (10); concurrency
+is `AVAIL_MAX_CONCURRENT_CHECKS` (8). All are in `.env.example`.
+
+### Concurrency
+
+`ThreadingHTTPServer` with daemon threads and a 30 s socket timeout. A global
+`BoundedSemaphore` (default 8) guards **engine calls, not requests**: a batch
+handler fans its names into the pool and never holds a slot while it waits, so
+a saturated pool cannot deadlock behind itself. Bodies are capped at 64 KiB;
+`SIGTERM` shuts the server down cleanly so a redeploy does not wait on a hung
+handler.
+
+The results cache (`availability/results.py`, TTL 600 s) is in memory here: a
+repeat question is answered with the original document, its original
+`checked_at` and `cached: true`, without touching a registry.
+
+### Deploy
+
+`Dockerfile` builds `python:3.14-slim`, runs `python3 -m webapp` as a non-root
+user, reads `PORT` (default 8080) and health-checks `/healthz`:
+
+```console
+$ docker build -t availability .
+$ docker run --rm -p 8080:8080 -e GITHUB_TOKEN=... availability
+```
+
+The production target is Railway (one instance, build = this `Dockerfile`,
+start = its `CMD`), with `GITHUB_TOKEN` set in the service environment — never
+in the repo. `avail.brinwold.com` is the custom domain. Hosting, DNS and env
+vars belong to Sam, per the plan's "Infra for Sam" block on issue #5.
+
 ## Tests
 
 ```console
-$ python3 -m unittest discover -s tests          # offline, ~1 s
+$ python3 -m unittest discover -s tests          # offline, ~3 s
 $ RUN_LIVE=1 python3 -m unittest discover -s tests   # hits the real registries
 ```
 
 The offline suite covers every verdict value, the bootstrap cache states
 (`cached`, `refreshed`, `stale`, `unavailable`), the 404-with-truncated-body
 case, the control paths (per-TLD scoping, the 24 h cache, cached failures,
-`retry-after` backoff, the sweep) and the CLI contract. `RUN_LIVE=1` adds the
-canonical regression names: `brinwald.com`, `cinderlab.com` and `brinwold.com`
-are registered with no useful DNS, so they must report `taken`.
+`retry-after` backoff, the sweep), the results cache policy, the CLI contract,
+and the web service: routes, every 400/404/405/413/429 shape, the rate limiter,
+batch ordering and de-duplication, body caps, the concurrency model, and the
+no-fork test that asserts the service's answer **is** `check_name`'s document
+under the same stub. `RUN_LIVE=1` adds the canonical regression names:
+`brinwald.com`, `cinderlab.com` and `brinwold.com` are registered with no
+useful DNS, so they must report `taken`.
 
 ## Environment
 
-Nothing is required. `.env.example` documents the two optional variables:
-`GITHUB_TOKEN` (raises the GitHub API rate limit) and `AVAIL_RDAP_BOOTSTRAP`
+The CLI needs nothing. The service needs `PORT` from its host and, in practice,
+`GITHUB_TOKEN` (unauthenticated api.github.com is 60 requests/hour per source
+IP, which a busy minute exhausts; with a token it is 5000). `.env.example`
+documents every variable with a one-line description:
+`PORT`, `AVAIL_HOST`, `AVAIL_RATE_CAPACITY`, `AVAIL_RATE_REFILL_PER_MIN`,
+`AVAIL_MAX_CONCURRENT_CHECKS`, `GITHUB_TOKEN`, and `AVAIL_RDAP_BOOTSTRAP`
 (testing only — points the bootstrap at a local stub).
 
 ## Stack
@@ -148,8 +242,9 @@ nothing new needed) — and CI is GitHub Actions `setup-python`, free on public
 repos. Rejected alternatives: Node/TypeScript (a build step and a runtime not
 on the box, for zero added capability), Go and Rust (nice single binaries,
 but nobody here writes them daily and the dev loop would be slower). The
-library boundary is the point: if v2 ever wants an HTTP service, it wraps
-this package behind a thin handler instead of a rewrite.
+library boundary is the point: the web service wraps this package behind a thin
+`http.server` handler (`webapp/`) rather than reimplementing it, which is why
+the honesty rules exist in exactly one place.
 
 Decided 2026-12-08. Owner: Architect.
 
@@ -169,6 +264,13 @@ Decided 2026-12-08. Owner: Architect.
 
 ## Infra
 
-None. No service, no database, no domain, no deploy target. CI: GitHub Actions
-(public repo, free). No required environment variables — `GITHUB_TOKEN` is
-optional and only raises the GitHub API rate limit; see `.env.example`.
+One Railway service (`availability`), built from this repo's `Dockerfile`,
+deployed from `main`, one instance, custom domain `avail.brinwold.com`
+(Railway terminates TLS; Cloudflare stays DNS-only so the service sees real
+client IPs). Health check path `/healthz`. Environment: `PORT` (Railway
+provides it) and `GITHUB_TOKEN`. CI: GitHub Actions on GitHub (`tests` on 3.12
+and 3.14), free on public repos.
+
+Provisioning, DNS, env vars and deploy settings are Sam's; the exact request is
+the "Infra for Sam" block on
+[issue #5](https://github.com/Brinwold/availability/issues/5).

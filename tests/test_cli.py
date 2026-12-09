@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from availability import __main__ as cli
-from availability import controls, net
+from availability import controls, net, results
 from support import (BOOTSTRAP_URL, FakeFetch, bootstrap_payload, domain_body,
                      json_response, status_response, write_cache)
 
@@ -42,6 +42,12 @@ def route_ok(url, headers):
 
 
 class CliCase(unittest.TestCase):
+    #: Tests in this class are about one cache layer at a time. The results
+    #: cache is disabled by default (TTL 0) so a repeat run still exercises the
+    #: control/bootstrap caches underneath; ``CliResultsCacheTests`` turns it
+    #: back on to pin the layer itself.
+    RESULT_TTL = 0
+
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
@@ -52,6 +58,8 @@ class CliCase(unittest.TestCase):
                                          "AVAIL_RDAP_BOOTSTRAP": BOOTSTRAP_URL}),
             mock.patch.object(controls, "CONTROLS_PATH", controls_file),
         ]
+        if self.RESULT_TTL is not None:
+            patches.append(mock.patch.object(results, "TTL_SECONDS", self.RESULT_TTL))
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -454,6 +462,76 @@ class SubprocessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, "")
         self.assertIn("invalid name", result.stderr)
+
+
+class CliResultsCacheTests(CliCase):
+    """The CLI's half of the results seam: ~/.cache/availability/results/."""
+
+    RESULT_TTL = None  # use the real 600 s policy
+
+    def test_a_repeat_run_is_served_from_disk_without_asking_anyone(self):
+        _, first, _, first_fake = self.run_cli(["brinwold"])
+        document = json.loads(first)
+        self.assertNotIn("cached", document)
+        self.assertTrue(document["sources"]["domain"]["com"]["evidence"].startswith("https://"))
+
+        code, second, _, second_fake = self.run_cli(["brinwold"])
+        self.assertEqual(second_fake.calls, [])
+        self.assertEqual(code, 0)
+        cached = json.loads(second)
+        self.assertEqual(cached["name"], "brinwold")
+        self.assertTrue(cached["cached"])
+        # The age of an answer is part of the answer: checked_at is not rewritten.
+        self.assertEqual(cached["checked_at"], document["checked_at"])
+        self.assertEqual(cached["sources"], document["sources"])
+        self.assertEqual(cached["cache"]["ttl_seconds"], results.TTL_SECONDS)
+        self.assertGreaterEqual(cached["cache"]["age_seconds"], 0)
+
+    def test_a_different_tld_list_is_a_different_question(self):
+        self.run_cli(["brinwold"])
+        _, second, _, fake = self.run_cli(["brinwold", "--tlds", "com,org"],
+                                          route=route_two_tlds)
+        document = json.loads(second)
+        self.assertNotIn("cached", document)
+        self.assertTrue(fake.calls)
+        # com came from the disk cache underneath; org was asked about (org has
+        # no control seed in this fixture, so it is unseeded but still checked).
+        self.assertIn("org", document["sources"]["domain"])
+
+    def test_an_error_document_is_never_stored(self):
+        def route(url, headers):
+            if "api.github.com" in url:
+                return status_response(500)
+            return route_ok(url, headers)
+
+        code, first, _, _ = self.run_cli(["brinwold"], route=route)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(first)["sources"]["github"]["status"], "error")
+        # Nothing stored, so the second run has to ask again.
+        _, second, _, fake = self.run_cli(["brinwold"], route=route)
+        self.assertNotIn("cached", json.loads(second))
+        self.assertTrue(any("api.github.com" in url for url in fake.urls))
+
+    def test_an_expired_document_is_asked_again(self):
+        self.run_cli(["brinwold"])
+        _, _, _, fake = self.run_cli(["brinwold"])
+        self.assertEqual(fake.calls, [])  # inside the TTL
+        # Age the file past the TTL rather than waiting ten minutes.
+        for path in (Path(self.home.name) / ".cache" / "availability" / "results").glob("*.json"):
+            blob = json.loads(path.read_text(encoding="utf-8"))
+            blob["expires_at"] = 0
+            path.write_text(json.dumps(blob), encoding="utf-8")
+        _, third, _, fake = self.run_cli(["brinwold"])
+        self.assertNotIn("cached", json.loads(third))
+        self.assertTrue(fake.calls)
+
+
+def route_two_tlds(url, headers):
+    if "/domain/organization-wide" in url:
+        return status_response(404)
+    if "/domain/brinwold.org" in url:
+        return status_response(404)
+    return route_ok(url, headers)
 
 
 if __name__ == "__main__":
