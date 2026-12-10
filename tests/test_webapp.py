@@ -738,6 +738,7 @@ class PageTests(ServerCase):
         row = row_block(body, "npm")
         self.assertTrue(row.startswith("rate-limited"))
         self.assertIn("registry said retry after 47m", row)
+        self.assertIn("refused", row)  # §5.2's verb, not a bare timestamp
         self.assertNotIn("free", row.lower())
 
     # -- usage errors ------------------------------------------------------
@@ -756,6 +757,27 @@ class PageTests(ServerCase):
         response = self.get("/?name=brinwold.com")
         self.assertEqual(response.status, 400)
         self.assertIn("Not a name we can check:", response.body.decode())
+
+    def test_the_dotted_name_alert_is_the_pinned_sentence_not_the_cli_hint(self):
+        body = self.get("/?name=brinwold.com").body.decode()
+        self.assertIn("Not a name we can check: dots are not allowed — type cinderlab, "
+                      "not cinderlab.com.", body)
+        self.assertNotIn("--tlds", body)
+        self.assertNotIn("1-63 chars", body)
+
+    def test_a_64_character_label_gets_the_length_sentence(self):
+        body = self.get("/?name=" + "a" * 64).body.decode()
+        self.assertIn("63 characters is the limit for a label.", body)
+        self.assertNotIn("--tlds", body)
+
+    def test_an_empty_tld_list_gets_the_pick_one_sentence(self):
+        body = self.get("/?name=brinwold&tlds=").body.decode()
+        self.assertIn("Pick at least one TLD, or there is no domain row to check.", body)
+        self.assertNotIn("no TLDs to check", body)
+
+    def test_the_refused_name_is_echoed_back_into_the_field(self):
+        body = self.get("/?name=brinwold.com").body.decode()
+        self.assertIn('value="brinwold.com"', body)
 
     def test_an_empty_name_is_a_400_page(self):
         self.assertEqual(self.get("/?name=").status, 400)
@@ -845,6 +867,54 @@ class PageTests(ServerCase):
         self.assertEqual(rows[".com"], "free")
         self.assertEqual(rows["npm"], "error")
         self.assertIn("no answer within 4s", body)
+
+
+class BrowserErrorPageTests(ServerCase):
+    """§5.4: a browser gets a page; an API client still gets the JSON document."""
+
+    BROWSER = {"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"}
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_an_unknown_path_is_a_page_for_a_browser(self):
+        response = self.get("/nope", headers=self.BROWSER)
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.header("content-type"), "text/html; charset=utf-8")
+        body = response.body.decode()
+        self.assertIn("That page is not here.", body)
+        self.assertIn("The check lives at the front page.", body)
+        self.assertIn("masthead", body)
+
+    def test_an_unknown_path_stays_json_for_a_client(self):
+        # http.client sends no Accept header: curl and urllib look like this.
+        response = self.get("/nope")
+        self.assertEqual(response.status, 404)
+        self.assertEqual(response.header("content-type"), "application/json; charset=utf-8")
+        self.assertEqual(response.json()["error"]["code"], "not_found")
+
+    def test_the_api_answers_json_even_when_a_browser_asks(self):
+        response = self.get("/check", headers=self.BROWSER)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.json()["error"]["code"], "missing_name")
+
+    def test_a_browser_gets_no_json_in_the_tab(self):
+        body = self.get("/nope", headers=self.BROWSER).body.decode()
+        self.assertNotIn('"error"', body)
+        self.assertIn("<!doctype html>", body)
+
+    def test_a_bug_is_a_page_for_a_browser_and_json_for_a_client(self):
+        with mock.patch.object(webapp.Handler, "_route",
+                               side_effect=RuntimeError("boom")), \
+                mock.patch.object(webapp.sys, "stderr", io.StringIO()):
+            page = self.get("/anything", headers=self.BROWSER)
+            api = self.get("/anything")
+        self.assertEqual(page.status, 500)
+        self.assertIn("We broke.", page.body.decode())
+        self.assertIn("no registry was blamed", page.body.decode())
+        self.assertEqual(api.status, 500)
+        self.assertEqual(api.json()["error"]["code"], "internal_error")
 
 
 class PageNoForkTests(ServerCase):

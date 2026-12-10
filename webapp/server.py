@@ -247,7 +247,12 @@ class Handler(BaseHTTPRequestHandler):
                 # next request line to be parsed out of the leftover bytes.
                 self.close_connection = True
                 headers.setdefault("Connection", "close")
+            if exc.status == 404 and self._wants_html():
+                # A browser asked for a page we do not have: §5.4's 404 page,
+                # not a JSON body in the tab. /check and /healthz stay JSON.
+                return self._send_html(404, page.missing_page())
             self._send_json(exc.status, error_body(exc.code, exc.message), headers)
+            return
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             self.close_connection = True
         except Exception:  # a bug here, never a verdict about a name
@@ -257,6 +262,8 @@ class Handler(BaseHTTPRequestHandler):
                 # wire: there is no honest 500 left to send, only a close.
                 self.close_connection = True
                 return
+            if self._wants_html():
+                return self._send_html(500, page.broken_page())
             self._send_json(500, error_body("internal_error",
                                             "the service hit an internal error"))
 
@@ -349,9 +356,18 @@ class Handler(BaseHTTPRequestHandler):
             _check_tld_count(tlds)
             label, clean_tlds = normalise(raw_name, tlds)
         except HttpError as exc:  # too many TLDs: still a page, not JSON
-            return self._page_notice(400, exc.message, about_tlds=True)
-        except ValueError as exc:  # §5.4: 400 with the form and the alert
-            return self._page_notice(400, str(exc))
+            return self._page_notice(400, f"Not a TLD we can check: {exc.message}",
+                                     raw_name)
+        except ValueError as exc:  # §5.4: the page owns this copy
+            message = str(exc)
+            if message.startswith("no TLDs"):
+                return self._page_notice(400, page.ALERT_NO_TLDS, raw_name)
+            if message.startswith("invalid TLD"):
+                # No §5.4 row for a malformed TLD: keep the engine's detail
+                # behind the page's own prefix rather than inventing copy.
+                return self._page_notice(400, f"Not a TLD we can check: {message}",
+                                         raw_name)
+            return self._page_notice(400, page.name_alert(raw_name), raw_name)
 
         # One token per name from the same bucket as /check: the HTML route is
         # not a way around the limit.
@@ -360,11 +376,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._page_limited(label, retry)
         self._stream_result(label, clean_tlds)
 
-    def _page_notice(self, status, message, about_tlds=None):
-        if about_tlds is None:
-            about_tlds = message.startswith(("invalid TLD", "no TLDs"))
-        prefix = "Not a TLD we can check: " if about_tlds else "Not a name we can check: "
-        self._send_html(status, page.notice_page(prefix + message))
+    def _page_notice(self, status, alert, name=""):
+        self._send_html(status, page.notice_page(alert, name=name))
 
     def _page_limited(self, label, retry):
         retry = max(1, int(retry))
@@ -506,7 +519,22 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in (extra or {}).items():
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _wants_html(self):
+        """True when a browser is looking at a URL that is not the API.
+
+        Only an explicit ``Accept: text/html`` counts, so ``curl`` and
+        ``urllib`` (no Accept, or ``*/*``) still get the JSON error document
+        the status-code contract pins. ``/check`` and ``/healthz`` never
+        answer HTML: their errors are the API's, whatever the client claims.
+        """
+        route = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if route in ("/check", "/healthz") or route.startswith("/check/"):
+            return False
+        accept = (self.headers.get("Accept") or "").lower()
+        return "text/html" in accept
 
     def _method_not_allowed(self, allow):
         raise HttpError(405, "method_not_allowed",

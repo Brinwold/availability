@@ -11,18 +11,27 @@
   to be replaced by her markup too.
 -->
 <style>
-  :root { color-scheme: light dark; --paper:#f7f4ee; --ink:#16181c; --ink-soft:#4b5158;
-    --ink-mute:#5f666e; --rule:#dcd6ca; --wrap:64rem; --measure:34rem;
-    --radius:2px; --tap:2.75rem; }
-  @media (prefers-color-scheme: dark) { :root { --paper:#14161a; --ink:#f1f0ea;
-    --ink-soft:#b8bdbe; --ink-mute:#8d949a; --rule:#2e3236; } }
+  @font-face { font-family:"Space Grotesk"; src:url("/fonts/space-grotesk.woff2")
+    format("woff2-variations"); font-weight:300 700; font-style:normal; font-display:swap; }
+  :root { color-scheme: light dark; --paper:#faf9f5; --ink:#16181c; --ink-soft:#4b5158;
+    --ink-mute:#5f666e; --accent:#7a3f22; --focus:#7a3f22; --rule:#dcd6ca; --wrap:64rem;
+    --measure:34rem; --radius:2px; --tap:2.75rem;
+    --font:"Space Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  @media (prefers-color-scheme: dark) { :root { --paper:#101214; --ink:#f1f0ea;
+    --ink-soft:#b8bdbe; --ink-mute:#8d949a; --accent:#d9a179; --focus:#d9a179;
+    --rule:#2e3236; } }
   * { box-sizing: border-box; }
   body { margin:0; padding:0 0 3rem; background:var(--paper); color:var(--ink);
-    font:17px/1.55 ui-sans-serif, system-ui, sans-serif; }
+    font-family:var(--font); font-size:1.0625rem; line-height:1.62; letter-spacing:-.005em;
+    -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;
+    font-synthesis-weight:none; }
   main, .masthead, .footnote, footer { max-width:var(--wrap); margin:0 auto;
     padding:0 clamp(1.25rem,5vw,3.5rem); }
   .masthead { padding-top:1.5rem; font-weight:600; }
-  a { color:var(--ink); }
+  a { color:var(--accent); }
+  /* Wordmark: ink, no underline, same on every page (spec §2). */
+  .masthead a { color:var(--ink); text-decoration:none; }
+  :focus-visible { outline:2px solid var(--focus); outline-offset:3px; }
   h1 { font-size:clamp(1.75rem,4.4vw,3rem); line-height:1.1; margin:1.5rem 0 .75rem; }
   .lede { max-width:var(--measure); color:var(--ink-soft); }
   form { margin:1.5rem 0 2.5rem; }

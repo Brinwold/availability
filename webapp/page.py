@@ -38,6 +38,32 @@ FOOTNOTE = ("Free means the registry had no record when we asked. It is not a "
             "someone else registers. Every row carries its own time.")
 DEFAULT_TLDS = "com,dev"
 
+#: Where "it is in the issues" points; used by the 404 and 500 pages.
+ISSUES_URL = "https://github.com/Brinwold/availability/issues"
+
+#: §5.4's invalid-name copy. The page owns these sentences; the engine's
+#: ``ValueError`` text is CLI output and mentions ``--tlds``, so it is never
+#: pasted into a page a browser user is looking at. The prefix is part of the
+#: treatment (spec §5.4), the sentence carries the failure.
+NAME_PREFIX = "Not a name we can check: "
+ALERT_DOTS = "dots are not allowed — type cinderlab, not cinderlab.com."
+ALERT_LONG = "63 characters is the limit for a label."
+ALERT_CHARS = "A name is letters, digits and hyphens."
+ALERT_NO_TLDS = "Pick at least one TLD, or there is no domain row to check."
+
+
+def name_alert(raw):
+    """The §5.4 sentence for a name the engine refused, chosen from the input."""
+    label = str(raw or "").strip()
+    if "." in label:
+        body = ALERT_DOTS
+    elif len(label) > 63:
+        body = ALERT_LONG
+    else:
+        body = ALERT_CHARS
+    return NAME_PREFIX + body
+
+
 #: What a row says when the engine did not answer inside the page budget.
 TIMEOUT_NOTE = "no answer within 4s"
 
@@ -47,18 +73,28 @@ SOURCE_LABELS = {"github": "GitHub", "npm": "npm", "pypi": "PyPI"}
 STATES = ("free", "taken", "rate-limited", "unverified", "error")
 
 STYLE = """
-:root { color-scheme: light dark; --paper:#f7f4ee; --ink:#16181c; --ink-soft:#4b5158;
-  --ink-mute:#5f666e; --accent:#7a3f22; --rule:#dcd6ca; --wrap:64rem; --measure:34rem;
-  --radius:2px; --tap:2.75rem; }
-@media (prefers-color-scheme: dark) { :root { --paper:#14161a; --ink:#f1f0ea;
-  --ink-soft:#b8bdbe; --ink-mute:#8d949a; --accent:#d9a179; --rule:#2e3236; } }
+@font-face { font-family:"Space Grotesk"; src:url("/fonts/space-grotesk.woff2")
+  format("woff2-variations"); font-weight:300 700; font-style:normal; font-display:swap; }
+:root { color-scheme: light dark; --paper:#faf9f5; --ink:#16181c; --ink-soft:#4b5158;
+  --ink-mute:#5f666e; --accent:#7a3f22; --focus:#7a3f22; --rule:#dcd6ca; --wrap:64rem;
+  --measure:34rem; --radius:2px; --tap:2.75rem; --s-1:.25rem; --s-2:.5rem;
+  --font:"Space Grotesk", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+@media (prefers-color-scheme: dark) { :root { --paper:#101214; --ink:#f1f0ea;
+  --ink-soft:#b8bdbe; --ink-mute:#8d949a; --accent:#d9a179; --focus:#d9a179;
+  --rule:#2e3236; } }
 * { box-sizing: border-box; }
 body { margin:0; padding:0 0 3rem; background:var(--paper); color:var(--ink);
-  font:17px/1.55 ui-sans-serif, system-ui, sans-serif; }
+  font-family:var(--font); font-size:1.0625rem; line-height:1.62; letter-spacing:-.005em;
+  -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale;
+  font-synthesis-weight:none; }
 main, .masthead, .footnote, footer { max-width:var(--wrap); margin:0 auto;
   padding:0 clamp(1.25rem,5vw,3.5rem); }
 .masthead { padding-top:1.5rem; font-weight:600; }
 a { color:var(--accent); }
+/* The wordmark is ink and un-underlined on every page: the masthead must not
+   change colour between the bare form and a result page (spec §2). */
+.masthead a { color:var(--ink); text-decoration:none; }
+:focus-visible { outline:2px solid var(--focus); outline-offset:3px; }
 h1 { font-size:clamp(1.75rem,4.4vw,3rem); line-height:1.1; margin:1.5rem 0 .75rem; }
 .lede { max-width:var(--measure); color:var(--ink-soft); }
 form { margin:1.5rem 0 2.5rem; }
@@ -81,13 +117,14 @@ th, td { text-align:left; vertical-align:top; padding:.75rem 1rem .75rem 0;
 thead th { border-top:1px solid var(--ink-mute); border-bottom:1px solid var(--ink-mute);
   font-size:.75rem; letter-spacing:.16em; text-transform:uppercase; color:var(--ink-mute); }
 .state { display:inline-block; font-size:.75rem; font-weight:600; letter-spacing:.16em;
-  text-transform:uppercase; padding:.15rem .5rem; border-radius:var(--radius); }
+  text-transform:uppercase; padding:var(--s-1) var(--s-2); border-radius:var(--radius); }
 tr[data-state=free] .state { background:var(--ink); color:var(--paper); }
 tr[data-state=taken] .state { border:1px solid var(--ink); }
 tr[data-state=unverified] .state { border:1px dashed var(--ink-mute); color:var(--ink-soft); }
 tr[data-state=error] .state { border:2px solid var(--accent); color:var(--accent); }
 tr[data-state=rate-limited] .state { border:0; padding-left:0; color:var(--accent); }
-td time { color:var(--ink-mute); font-size:.8125rem; white-space:nowrap; }
+td time { color:var(--ink-mute); font-size:.8125rem; white-space:nowrap;
+  font-variant-numeric:tabular-nums; }
 .banner { border:2px solid var(--accent); color:var(--accent); padding:.75rem 1rem;
   border-radius:var(--radius); max-width:var(--measure); }
 .alert { color:var(--accent); max-width:var(--measure); font-weight:600; }
@@ -161,9 +198,54 @@ def tail():
 """
 
 
-def notice_page(alert, title=TITLE):
-    """A page-level notice: the form, the alert, nothing pretended."""
-    return head(title) + form_html(alert=alert) + tail()
+def notice_page(alert, name="", title=TITLE):
+    """A page-level notice: the form, the alert, nothing pretended.
+
+    The submitted name is echoed into the field: the visitor sees what we
+    refused, and the alert is §5.4's sentence rather than the engine's.
+    """
+    return head(title) + form_html(name=name, alert=alert) + tail()
+
+
+def _message_page(title, heading, paragraphs, link_text, link_href):
+    lines = "\n".join(f'<p class="lede">{esc(para)}</p>' for para in paragraphs)
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<meta name="description" content="{esc(DESCRIPTION)}">
+<style>{STYLE}</style>
+</head>
+<body>
+<header class="masthead"><a href="/">brinwold</a> · check a name</header>
+<main>
+<h1>{esc(heading)}</h1>
+{lines}
+<p><a href="{esc(link_href)}">{esc(link_text)}</a></p>
+</main>
+<footer><span>© 2026 Brinwold</span>
+<a href="{ISSUES_URL}">github.com/Brinwold/availability</a></footer>
+</body>
+</html>
+"""
+
+
+def missing_page(title="Page not found — Brinwold"):
+    """404 for a browser: §5.4's whole-page copy, same masthead, one link."""
+    return _message_page(title, "That page is not here.",
+                         ["The check lives at the front page."],
+                         "Check a name", "/")
+
+
+def broken_page(title="We broke — Brinwold"):
+    """500 for a browser: no verdict, no blame shifted onto a registry."""
+    return _message_page(
+        title, "We broke.",
+        ["Nothing was checked, and no registry was blamed.",
+         "Reload in a minute. If it keeps happening, it is in the issues."],
+        "Open an issue", ISSUES_URL)
 
 
 def limited_page(label, retry_after, title=TITLE):
@@ -255,7 +337,7 @@ def _evidence(key, verdict, state):
         wait = human_wait(verdict.get("retry_after_s"))
         said = f"registry said retry after {wait}" if wait else "registry refused the request"
         if when:
-            return f"{esc(said)} · {when}"
+            return f"{esc(said)} · refused {when}"
         return esc(said)
 
     if state == "error":
