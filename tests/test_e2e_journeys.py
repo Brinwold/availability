@@ -24,7 +24,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 RUN_LIVE = os.environ.get("RUN_LIVE") == "1"
@@ -48,6 +50,28 @@ def veredicts(document):
     for source in ("github", "npm", "pypi"):
         found.append((source, document["sources"][source]["status"]))
     return found
+
+
+def sweep_outcome(result):
+    """What a ``--sweep`` run means for the journey that asked for it.
+
+    ``("liar", detail)`` — exit 2: the instruments failed, i.e. a seed no longer
+    lies down or the bootstrap was unavailable. That is the failure the whole
+    control design exists to detect, so a journey must **fail** on it; skipping
+    it puts a not-run tick on the one result a human reads as live evidence.
+
+    ``("busy", detail)`` — a registry throttled this runner (429). The tool is
+    behaving correctly and the journey genuinely could not run: skip.
+
+    ``("ok", "")`` — every seed answered, the sweep can be trusted.
+    """
+    if result.returncode == 2:
+        return "liar", (result.stderr.strip() or "control sweep exited 2")
+    document = (json.loads(result.stdout) if result.stdout.strip() else {}).get("sweep") or {}
+    limited = document.get("rate_limited") or []
+    if limited:
+        return "busy", ", ".join(str(entry.get("tld")) for entry in limited)
+    return "ok", ""
 
 
 class CliCase(unittest.TestCase):
@@ -177,13 +201,13 @@ class LiveJourneyTests(CliCase):
         # the controls must come from cache and the run must cost one probe per
         # name/TLD only.
         sweep = self.run_cli("--sweep", "--compact")
-        if sweep.returncode == 2:
-            self.skipTest("control sweep failed: " + sweep.stderr.strip())
-        sweep_document = json.loads(sweep.stdout)["sweep"]
-        if sweep_document["rate_limited"]:
-            self.skipTest("registry rate-limited this runner ("
-                          + ", ".join(str(entry.get("tld")) for entry in sweep_document["rate_limited"])
+        state, detail = sweep_outcome(sweep)
+        if state == "busy":
+            self.skipTest("registry rate-limited this runner (" + detail
                           + "); re-run after a cooldown")
+        self.assertEqual(state, "ok",
+                         "control sweep failed — a seed lied down or the bootstrap was"
+                         " unavailable, so this journey must not pass: " + detail)
 
         controls = json.loads((REPO / "controls.json").read_text(encoding="utf-8"))
         tlds = list(controls)
@@ -267,6 +291,104 @@ class LyingRegistryTests(CliCase):
         domain_statuses = [s for where, s in veredicts(document) if where.startswith("domain.")]
         self.assertNotIn("free", domain_statuses)
         self.assertIn("control failed", result.stderr)
+
+
+class _StubServer(ThreadingHTTPServer):
+    """Loopback server that carries the stub registry it belongs to."""
+
+    registry = None
+
+
+class StubRegistry:
+    """A loopback registry that answers however the test tells it to.
+
+    Serves the IANA bootstrap with exactly one TLD (``com``) pointing at itself,
+    so ``--sweep`` has one seed to judge and no real network is touched.
+    """
+
+    def __init__(self, mode="liar"):
+        self.mode = mode
+        self.httpd = _StubServer(("127.0.0.1", 0), _StubHandler)
+        self.httpd.registry = self
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}/rdap/com/"
+        self.url = f"http://127.0.0.1:{self.port}/dns.json"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _StubHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802 — http.server's spelling
+        registry = self.server.registry
+        if self.path == "/dns.json":
+            return self._send(200, {"description": "fixture",
+                                    "services": [[["com"], [registry.base]]]},
+                              {"content-type": "application/json"})
+        if registry.mode == "throttled":
+            return self._send(429, {}, {"retry-after": "600"})
+        if registry.mode == "liar":
+            return self._send(404, {})
+        # healthy: the seed answers 200 as a registered domain, everything else 404
+        if "google.com" in self.path:
+            return self._send(200, {"objectClassName": "domain", "ldhName": "google.com",
+                                    "events": [{"eventAction": "registration",
+                                                "eventDate": "1997-09-15T00:00:00Z"}]},
+                              {"content-type": "application/json"})
+        return self._send(404, {})
+
+    def _send(self, status, payload, headers=None):
+        body = json.dumps(payload).encode("utf-8") if payload else b""
+        self.send_response(status)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def log_message(self, format, *args):  # keep the suite output readable
+        pass
+
+
+class SweepTrustTests(CliCase):
+    """Issue #8: the sweep's exit 2 is a verdict, not a reason to look away.
+
+    Offline by construction — a loopback bootstrap and registry, no secrets, no
+    live calls — so the rule is exercised by CI and not only by whoever runs
+    ``RUN_LIVE=1`` by hand.
+    """
+
+    def stub(self, mode):
+        registry = StubRegistry(mode)
+        self.addCleanup(registry.stop)
+        self.env["AVAIL_RDAP_BOOTSTRAP"] = registry.url
+        return registry
+
+    def test_a_seed_that_answers_404_fails_the_journey_not_skips_it(self):
+        self.stub("liar")
+        result = self.run_cli("--sweep", "--compact")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        state, detail = sweep_outcome(result)
+        self.assertEqual(state, "liar", detail)
+        self.assertIn("control failed", detail)
+
+    def test_a_throttled_registry_is_a_skip_not_a_failure(self):
+        self.stub("throttled")
+        result = self.run_cli("--sweep", "--compact")
+        state, detail = sweep_outcome(result)
+        self.assertEqual(state, "busy", result.stdout + result.stderr)
+        self.assertIn("com", detail)
+
+    def test_a_registry_that_lies_down_is_trusted(self):
+        self.stub("healthy")
+        result = self.run_cli("--sweep", "--compact")
+        state, detail = sweep_outcome(result)
+        self.assertEqual(state, "ok", result.stdout + result.stderr)
+        self.assertEqual(detail, "")
 
 
 if __name__ == "__main__":
