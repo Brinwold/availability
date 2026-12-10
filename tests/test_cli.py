@@ -64,6 +64,10 @@ class CliCase(unittest.TestCase):
                 code = cli.main(argv)
         return code, out.getvalue(), err.getvalue(), fake
 
+    def set_controls(self, mapping):
+        (Path(self.home.name) / "controls.json").write_text(
+            json.dumps(mapping), encoding="utf-8")
+
 
 class ContractTests(CliCase):
     def test_full_run_contract(self):
@@ -82,9 +86,18 @@ class ContractTests(CliCase):
         self.assertEqual(document["sources"]["npm"]["status"], "free")
         self.assertEqual(document["sources"]["pypi"]["status"], "free")
         self.assertEqual(document["controls_failed"], [])
-        self.assertEqual(document["tool"]["version"], "1.0.0")
+        self.assertEqual(document["tool"]["version"], "1.1.0")
         self.assertIn("state", document["tool"]["iana_bootstrap"])
         self.assertIn("age_hours", document["tool"]["iana_bootstrap"])
+        control_tool = document["tool"]["controls"]
+        self.assertEqual(control_tool["mode"], "on-demand")
+        self.assertEqual(control_tool["asserted"], 1)
+        self.assertEqual(control_tool["from_cache"], 0)
+        self.assertEqual(control_tool["tlds"]["com"]["status"], "ok")
+        self.assertEqual(control_tool["tlds"]["com"]["source"], "live")
+        self.assertRegex(control_tool["tlds"]["com"]["checked_at"], CHECKED_AT)
+        self.assertIn("age_hours", control_tool["tlds"]["com"])
+        self.assertEqual(control_tool["sweep"]["state"], "missing")
         for source in ("github", "npm", "pypi"):
             verdict = document["sources"][source]
             self.assertRegex(verdict["checked_at"], CHECKED_AT)
@@ -221,6 +234,167 @@ class UsageErrorTests(CliCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 cli.main(["brinwold", "--bogus"])
         self.assertEqual(caught.exception.code, 1)
+
+
+class CachedControlTests(CliCase):
+    def test_repeat_runs_reuse_the_control_assertion(self):
+        code, _, _, _ = self.run_cli(["brinwold"])
+        self.assertEqual(code, 0)
+        code, stdout, _, second = self.run_cli(["brinwold"])
+        self.assertEqual(code, 0)
+        document = json.loads(stdout)
+        control_tool = document["tool"]["controls"]
+        self.assertEqual(control_tool["asserted"], 0)
+        self.assertEqual(control_tool["from_cache"], 1)
+        self.assertEqual(control_tool["tlds"]["com"]["source"], "cache")
+        # Only the name itself was asked about; the seed stayed cached.
+        self.assertEqual([url for url in second.urls if "/domain/" in url], [TAKEN])
+
+    def test_an_unrequested_tld_failure_does_not_fail_the_run(self):
+        self.set_controls({"com": "google.com", "dev": "web.dev"})
+
+        def route(url, headers):
+            if url == BOOTSTRAP_URL:
+                return json_response(bootstrap_payload(
+                    {"com": [RDAP], "dev": ["https://pubapi.registry.google/rdap/"]}))
+            if url.endswith("/domain/web.dev"):
+                return status_response(404)  # dev's seed is dead
+            return route_ok(url, headers)
+
+        code, stdout, stderr, fake = self.run_cli(["brinwold"], route=route)
+        self.assertEqual(code, 0, stderr)
+        document = json.loads(stdout)
+        self.assertEqual(document["controls_failed"], [])
+        self.assertNotIn("web.dev", " ".join(fake.urls))
+        self.assertEqual(set(document["tool"]["controls"]["tlds"]), {"com"})
+
+
+class RateLimitTests(CliCase):
+    def test_a_rate_limited_tld_is_an_error_verdict_not_a_failure(self):
+        self.set_controls({"au": "auda.au"})
+        AU = "https://rdap.cctld.au/rdap/"
+
+        def route(url, headers):
+            if url == BOOTSTRAP_URL:
+                return json_response(bootstrap_payload({"com": [RDAP], "au": [AU]}))
+            if url == AU + "domain/auda.au":
+                return status_response(429, {"retry-after": "3600"})
+            if "/domain/" in url:
+                return status_response(404)
+            return status_response(404)
+
+        code, stdout, stderr, _ = self.run_cli(["brinwold", "--tlds", "com,au"], route=route)
+        self.assertEqual(code, 0, stderr)
+        document = json.loads(stdout)
+        verdict = document["sources"]["domain"]["au"]
+        self.assertEqual(verdict["status"], "error")
+        self.assertIn("rate-limited (retry after 3600s)", verdict["note"])
+        self.assertEqual(verdict["evidence"], AU + "domain/auda.au")
+        self.assertEqual(document["controls_failed"], [])
+        self.assertEqual(document["tool"]["controls"]["tlds"]["au"]["status"], "rate-limited")
+        self.assertIn("rate-limited", stderr)
+
+        # Inside the window: no polling at all, not even the name.
+        def explode(url, headers):
+            if "/domain/" in url:
+                self.fail("polled a rate-limited registry: " + url)
+            return route(url, headers)
+
+        code, stdout, _, fake = self.run_cli(["brinwold", "--tlds", "au"], route=explode)
+        self.assertEqual(code, 0)
+        self.assertEqual([url for url in fake.urls if "/domain/" in url], [])
+        self.assertEqual(json.loads(stdout)["sources"]["domain"]["au"]["status"], "error")
+
+
+class SweepCommandTests(CliCase):
+    def cache_path(self):
+        return Path(self.home.name) / ".cache" / "availability" / "controls.json"
+
+    def test_sweep_asserts_every_seed_and_warms_the_cache(self):
+        self.set_controls({"com": "google.com"})
+        code, stdout, stderr, fake = self.run_cli(["--sweep"])
+        self.assertEqual(code, 0, stderr)
+        document = json.loads(stdout)
+        self.assertEqual(document["sweep"]["checked"], 1)
+        self.assertEqual(document["sweep"]["failed"], [])
+        self.assertEqual(document["sweep"]["tlds"], {"com": "ok"})
+        self.assertEqual(len([url for url in fake.urls if "/domain/" in url]), 2)
+
+        code, stdout, _, second = self.run_cli(["brinwold"])
+        self.assertEqual(code, 0)
+        document = json.loads(stdout)
+        self.assertEqual(document["tool"]["controls"]["tlds"]["com"]["source"], "cache")
+        self.assertEqual(document["tool"]["controls"]["sweep"]["state"], "fresh")
+        self.assertEqual([url for url in second.urls if "/domain/" in url], [TAKEN])
+
+    def test_a_stale_sweep_warns_but_does_not_fail(self):
+        self.cache_path().parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path().write_text(json.dumps({
+            "version": 1,
+            "tlds": {},
+            "sweep": {"checked_at": time.time() - 30 * 3600, "checked": 30,
+                      "failed_tlds": [], "rate_limited_tlds": []},
+        }), encoding="utf-8")
+
+        code, stdout, stderr, _ = self.run_cli(["brinwold"])
+        self.assertEqual(code, 0, stderr)
+        document = json.loads(stdout)
+        self.assertEqual(document["tool"]["controls"]["sweep"]["state"], "stale")
+        self.assertGreater(document["tool"]["controls"]["sweep"]["age_hours"], 24)
+        self.assertIn("control sweep is", stderr)
+        self.assertEqual(document["sources"]["domain"]["com"]["status"], "taken")
+
+    def test_sweep_takes_no_name_and_a_run_needs_one(self):
+        code, stdout, stderr, _ = self.run_cli(["--sweep", "brinwold"])
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        code, stdout, stderr, _ = self.run_cli([])
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("--sweep", stderr)
+
+
+class RequestBudgetTests(CliCase):
+    """The v1.1 acceptance criterion, offline: five consecutive runs of three
+    names against com + dev + a rate-limited au.
+
+    30 name probes are the honest floor (the name's own verdict is a fresh
+    probe); the controls cost five requests on the first run and nothing after,
+    and the banned registry is never asked again. 35 <= 40, exit 0 throughout.
+    """
+
+    DEV = "https://pubapi.registry.google/rdap/"
+    AU = "https://rdap.cctld.au/rdap/"
+
+    def test_five_runs_of_three_names_on_three_tlds_stay_under_40_rdap_requests(self):
+        self.set_controls({"com": "google.com", "dev": "web.dev", "au": "auda.au"})
+
+        def route(url, headers):
+            if url == BOOTSTRAP_URL:
+                return json_response(bootstrap_payload(
+                    {"com": [RDAP], "dev": [self.DEV], "au": [self.AU]}))
+            if url.endswith("/domain/google.com") or url.endswith("/domain/web.dev"):
+                return json_response(domain_body("seed"))
+            if self.AU in url:
+                return status_response(429, {"retry-after": "86400"})
+            if "/domain/" in url:
+                return status_response(404)
+            return status_response(404)
+
+        total = 0
+        for _ in range(5):
+            for name in ("alpha1", "beta2", "gamma3"):
+                code, stdout, stderr, fake = self.run_cli(
+                    [name, "--tlds", "com,dev,au"], route=route)
+                self.assertEqual(code, 0, stderr)
+                document = json.loads(stdout)
+                self.assertEqual(document["controls_failed"], [])
+                self.assertEqual(document["sources"]["domain"]["au"]["status"], "error")
+                self.assertIn("rate-limited", document["sources"]["domain"]["au"]["note"])
+                total += len([url for url in fake.urls if "/domain/" in url])
+
+        self.assertEqual(total, 35)  # 30 name probes + com(2) + dev(2) + au(1) once
+        self.assertLessEqual(total, 40)
 
 
 class SubprocessTests(unittest.TestCase):

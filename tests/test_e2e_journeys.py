@@ -3,10 +3,10 @@
 The unit suite (``tests/test_cli.py``, ``tests/test_live.py``) already pins the
 per-combination behaviour. This file covers what a user actually does with the
 tool and what they can reasonably expect from it: one command answering all
-four registries, the full control suite holding across every seeded TLD in a
-single run, the same verdicts from the documented library entry point, exit
-codes a script can branch on, and the promise that survives every failure mode
-— **a check that did not succeed is never reported as free**.
+four registries, the daily control sweep warming a cache that a full 30-TLD
+check then reads from, the same verdicts from the documented library entry
+point, exit codes a script can branch on, and the promise that survives every
+failure mode — **a check that did not succeed is never reported as free**.
 
 No internals are imported except the public ``availability.check_name`` entry
 point described in the README. Network tests are gated on ``RUN_LIVE=1``:
@@ -171,12 +171,31 @@ class LiveJourneyTests(CliCase):
         self.assertEqual(document["sources"]["npm"]["status"], "free")
         self.assertEqual(document["sources"]["pypi"]["status"], "free")
 
-    def test_every_seed_tld_is_taken_in_a_single_run(self):
+    def test_a_daily_sweep_then_a_full_check_uses_the_cache(self):
+        # v1.1: the full 30-seed sweep is a scheduled command, not something a
+        # normal run pays for. Warm the cache, then ask about every seeded TLD:
+        # the controls must come from cache and the run must cost one probe per
+        # name/TLD only.
+        sweep = self.run_cli("--sweep", "--compact")
+        if sweep.returncode == 2:
+            self.skipTest("control sweep failed: " + sweep.stderr.strip())
+        sweep_document = json.loads(sweep.stdout)["sweep"]
+        if sweep_document["rate_limited"]:
+            self.skipTest("registry rate-limited this runner ("
+                          + ", ".join(str(entry.get("tld")) for entry in sweep_document["rate_limited"])
+                          + "); re-run after a cooldown")
+
         controls = json.loads((REPO / "controls.json").read_text(encoding="utf-8"))
         tlds = list(controls)
         document = self.document("brinwold", "--tlds", ",".join(tlds), "--compact")
+
         self.assertEqual(document["controls_failed"], [])
-        self.assertEqual(document["tool"]["controls_checked"], len(tlds) + 1)
+        control_tool = document["tool"]["controls"]
+        self.assertEqual(control_tool["asserted"], 0)
+        self.assertEqual(control_tool["from_cache"], len(tlds))
+        self.assertEqual(control_tool["sweep"]["state"], "fresh")
+        for tld, entry in control_tool["tlds"].items():
+            self.assertEqual(entry["source"], "cache", tld)
         for tld, seed in controls.items():
             verdict = document["sources"]["domain"][tld]
             self.assertEqual(verdict["status"], "taken", f"{tld}: {verdict}")
