@@ -44,7 +44,11 @@
    60/h per source IP). Deploy config lives in the repo (Dockerfile,
    `.env.example`).
 7. **`tlds` is capped at 10 distinct entries** (`400 too_many_tlds`) — part of
-   the v1 contract, approved 2026-12-09.
+   the v1 contract, approved 2026-12-09. The write path carries its own caps:
+   **`MAX_BATCH = 10` names, `MAX_BODY = 64 KiB`** per `POST /check`, and
+   **no CORS in v1, deliberately** — the page is same-origin, and a public
+   API any third-party web page can drive through a visitor's IP is a
+   decision, not a convenience (protects the shared rate bucket).
 
 ## Consequences
 
