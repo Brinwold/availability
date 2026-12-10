@@ -10,6 +10,7 @@ import json
 import sys
 
 from . import __version__, check_name, sweep_controls
+from . import results as _results
 
 
 class _Parser(argparse.ArgumentParser):
@@ -111,7 +112,7 @@ def main(argv=None):
         return 1
 
     try:
-        document = check_name(args.name, tuple(args.tlds))
+        document = check_name(args.name, tuple(args.tlds), cache=_results.file_cache())
     except ValueError as exc:
         print(f"availability: error: {exc}", file=sys.stderr)
         return 1

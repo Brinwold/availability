@@ -17,10 +17,38 @@ from . import net
 from .clock import utcnow
 
 
-def verdict(status, evidence, checked_at=None, note=None, **extra):
-    result = {"status": status, "evidence": evidence, "checked_at": checked_at or utcnow()}
+REASONS = ("rate-limited", "upstream")
+
+
+def verdict(status, evidence, checked_at=None, note=None, reason=None,
+            retry_after_s=None, **extra):
+    """One verdict: what a registry said, when we asked, and why it failed.
+
+    ``checked_at`` is the moment we asked. For ``unverified`` nothing was
+    asked, so the key is present and ``null`` -- a timestamp there would be a
+    lie the page would have to launder.
+
+    ``reason`` is the machine-readable half of an ``error`` (``rate-limited``
+    when the registry refused us, ``upstream`` for everything else); ``note``
+    stays the human half. ``retry_after_s`` is included only when the registry
+    itself supplied a wait.
+    """
+    if status == "unverified":
+        stamp = None
+    else:
+        stamp = checked_at or utcnow()
+    result = {"status": status, "evidence": evidence, "checked_at": stamp}
     if note:
         result["note"] = note
+    if status == "error":
+        reason = "upstream" if reason is None else reason
+        if reason not in REASONS:
+            raise ValueError(f"unknown error reason {reason!r}: expected one of {REASONS}")
+        result["reason"] = reason
+        if retry_after_s is not None:
+            result["retry_after_s"] = int(retry_after_s)
+    elif reason is not None or retry_after_s is not None:
+        raise ValueError(f"reason/retry_after_s only belong on error verdicts, not {status!r}")
     result.update(extra)
     return result
 
@@ -48,7 +76,7 @@ def _request(fetch, url):
         return fetch(url)
 
 
-def _retry_after(response):
+def retry_after_s(response):
     """The registry's own backoff, in whole seconds, or None.
 
     Only the delta-seconds form (``retry-after: 86129``) is meaningful for a
@@ -66,10 +94,7 @@ def _retry_after(response):
 
 def rate_limited(verdict):
     """True when a failed probe was a registry refusing us, not a broken name."""
-    return verdict.get("status") == "error" and (
-        verdict.get("retry_after") is not None
-        or str(verdict.get("note", "")).startswith("rate-limited")
-    )
+    return verdict.get("status") == "error" and verdict.get("reason") == "rate-limited"
 
 
 def check_domain(name, tld, bootstrap, fetch=None):
@@ -109,11 +134,11 @@ def check_domain(name, tld, bootstrap, fetch=None):
         if response.status == 429:
             # A rate limit is the registry's answer about US, not about the name.
             # Stop: the other endpoints belong to the same operator.
-            retry_after = _retry_after(response)
-            note = ("rate-limited (retry after %ss)" % retry_after
-                    if retry_after is not None else "rate-limited (retry after unknown)")
-            extra = {"retry_after": retry_after} if retry_after is not None else {}
-            return verdict("error", target, checked_at, note=note, **extra)
+            seconds = retry_after_s(response)
+            note = ("rate-limited (retry after %ss)" % seconds
+                    if seconds is not None else "rate-limited (retry after unknown)")
+            return verdict("error", target, checked_at, note=note,
+                           reason="rate-limited", retry_after_s=seconds)
 
         if response.status == 200:
             try:
