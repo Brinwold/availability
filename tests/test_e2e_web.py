@@ -16,6 +16,13 @@ Offline by default *except* for the registry calls a real check makes — that i
 the product. Run it with:
 
     python3 -m unittest tests.test_e2e_web -v
+
+Against a deployed service, same file, no boot:
+
+    AVAIL_E2E_BASE_URL=https://avail.brinwold.com python3 -m unittest tests.test_e2e_web -v
+
+The rate-limit journey is local-only (it shrinks the bucket with an env var at
+boot, which a remote deploy does not let us do) and skips there.
 """
 
 from __future__ import annotations
@@ -43,6 +50,9 @@ STATES = ("free", "taken", "rate-limited", "unverified", "error")
 ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
 ROW = re.compile(r'<tr data-state="([a-z-]+)">')
 
+#: Point the whole suite at a deploy instead of booting the checkout.
+REMOTE_URL = (os.environ.get("AVAIL_E2E_BASE_URL") or "").rstrip("/")
+
 
 def gibberish(length=12):
     return "".join(secrets.choice(ALPHABET) for _ in range(length))
@@ -55,9 +65,19 @@ def free_port():
 
 
 class Service:
-    """The real process, on a port nobody else is using."""
+    """The real process, on a port nobody else is using — or a remote deploy.
+
+    Set ``AVAIL_E2E_BASE_URL`` (e.g. ``https://avail.brinwold.com``) to run the
+    same journeys against a deployed service instead of booting the checkout.
+    """
 
     def __init__(self, **env):
+        self.home = None
+        self.proc = None
+        if REMOTE_URL:
+            self.url = REMOTE_URL
+            self.wait_ready()
+            return
         self.home = tempfile.TemporaryDirectory()
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
@@ -76,7 +96,7 @@ class Service:
     def wait_ready(self, timeout=30.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
+            if self.proc is not None and self.proc.poll() is not None:
                 stderr = self.proc.stderr.read() if self.proc.stderr else ""
                 raise AssertionError("webapp exited before it served: " + (stderr or "no stderr"))
             try:
@@ -99,17 +119,19 @@ class Service:
                 return error.code, dict(error.headers), error.read().decode("utf-8")
 
     def close(self):
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-        for pipe in (self.proc.stdout, self.proc.stderr):
-            if pipe is not None:
-                pipe.close()
-        self.home.cleanup()
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+            for pipe in (self.proc.stdout, self.proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        if self.home is not None:
+            self.home.cleanup()
 
 
 class ServiceCase(unittest.TestCase):
@@ -210,6 +232,11 @@ class LimitedVisitor(ServiceCase):
     """A visitor who runs out of allowance gets a banner, not a free answer."""
 
     env = {"AVAIL_RATE_CAPACITY": 1, "AVAIL_RATE_REFILL_PER_MIN": 1}
+
+    def setUp(self):
+        if REMOTE_URL:
+            self.skipTest("needs to boot the service with a shrunken bucket")
+        super().setUp()
 
     def test_the_second_check_is_a_429_banner_that_says_nothing_was_checked(self):
         label = gibberish()
