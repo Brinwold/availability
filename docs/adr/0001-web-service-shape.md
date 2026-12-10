@@ -19,8 +19,8 @@
 
 1. **Server = stdlib `ThreadingHTTPServer` wrapped around the engine.** Zero
    new dependencies, no framework. Rejected: Bun/Hono (a second runtime for a
-   ~200-line server), Flask/FastAPI (dependencies whose conveniences stdlib
-   already covers). The engine already exposes the seams the routes need
+   server the stdlib serves fine), Flask/FastAPI (dependencies whose
+   conveniences stdlib already covers). The engine already exposes the seams the routes need
    (`check_name(..., cache=)`, `iter_checks(...)`).
 2. **The page is server-rendered, streamed, zero JS** (§8 ruling, option A).
    `GET /` is dual-mode: bare = static form, rate-exempt; `?name=` = chunked
@@ -52,5 +52,7 @@
   Horizontal scaling means Redis plus a shared cache — and a new ADR.
 - The page's look (palette, type, states, copy) is Design's contract —
   `designs/check-page.md` — not this ADR's.
-- 404/500 whole-page HTML is follow-up scope per the review on PR #7; JSON
-  remains the answer for `/check` and `Accept: application/json` clients.
+- 404/500 answer whole-page HTML to browsers (`Accept: text/html`) — shipped
+  with the fix round on PR #7 (`26a84f0`); `/check`, `/healthz` and every
+  non-HTML `Accept` stay JSON. QA's E2E pins the split so neither side
+  regresses silently.
