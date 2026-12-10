@@ -109,8 +109,10 @@ class Service:
         self.close()
         raise AssertionError(f"webapp did not answer /healthz within {timeout:.0f}s")
 
-    def get(self, path, timeout=60):
+    def get(self, path, timeout=60, headers=None):
         request = urllib.request.Request(self.url + path)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.status, dict(response.headers), response.read().decode("utf-8")
@@ -186,6 +188,35 @@ class VisitorJourneys(ServiceCase):
         self.assertEqual(status, 400)
         self.assertIn('role="alert"', body)
         self.assertNotIn("<table", body)
+
+    def test_the_alerts_are_the_pinned_copy_and_never_cli_syntax(self):
+        cases = (
+            ("/?name=google.com",
+             "Not a name we can check: dots are not allowed — type cinderlab, not cinderlab.com."),
+            ("/?name=" + "a" * 64,
+             "Not a name we can check: 63 characters is the limit for a label."),
+            ("/?name=google&tlds=",
+             "Pick at least one TLD, or there is no domain row to check."),
+        )
+        for path, pinned in cases:
+            status, _, body = self.service.get(path)
+            self.assertEqual(status, 400, path)
+            self.assertIn(pinned, body, path)
+            self.assertNotIn("--tlds", body, f"{path}: CLI syntax leaked onto a web page")
+
+    def test_a_mistyped_url_in_a_browser_is_a_page_not_raw_json(self):
+        browser = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+        status, headers, body = self.service.get("/nope", headers=browser)
+        self.assertEqual(status, 404)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn("<!doctype html>", body.lower())
+        self.assertNotIn('"error"', body, "a browser should not be handed the JSON error body")
+
+        # ... and the API client that sends no Accept still gets the document.
+        status, headers, body = self.service.get("/nope")
+        self.assertEqual(status, 404)
+        self.assertIn("application/json", headers.get("Content-Type", ""))
+        self.assertEqual(json.loads(body)["error"]["code"], "not_found")
 
     def test_a_tld_with_no_rdap_is_unverified_and_never_called_free(self):
         label = gibberish()
