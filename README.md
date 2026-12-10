@@ -234,6 +234,30 @@ start = its `CMD`), with `GITHUB_TOKEN` set in the service environment — never
 in the repo. `avail.brinwold.com` is the custom domain. Hosting, DNS and env
 vars belong to Sam, per the plan's "Infra for Sam" block on issue #5.
 
+`railway.toml` is committed so the platform is told what this repo is instead of
+being asked to guess:
+
+| setting | value | why it is in the file |
+|---|---|---|
+| builder | `DOCKERFILE` | Railpack autodetected a language app and failed: "could not determine how to build the app" (2026-12-10) |
+| start | `python3 -m webapp` | identical to the image `CMD`, so a dashboard override cannot drift from the repo |
+| healthcheck | `GET /healthz` | the same path the container's own `HEALTHCHECK` uses |
+| replicas | **1** | the rate bucket and the results cache are process memory (ADR 0001). A second replica silently multiplies the advertised limit and splits the cache, and neither shows up from outside |
+
+Runbook, one line per field, for whoever wires the service:
+
+```console
+repo     Brinwold/availability, branch main
+build    Dockerfile at the repo root (no build command, no install step)
+start    python3 -m webapp
+port     8080
+health   /healthz
+env      GITHUB_TOKEN  classic PAT, no scopes. Optional, but the GitHub column
+                       degrades to `error` at 60 req/h without it
+domain   avail.brinwold.com  CNAME to Railway, DNS-only (grey cloud) so Railway
+                             terminates TLS and the app sees real client IPs
+```
+
 ## Tests
 
 ```console

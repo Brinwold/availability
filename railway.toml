@@ -1,0 +1,28 @@
+# Railway build/deploy config — committed so the platform does not have to be
+# told by hand what this repo is. Keep in sync with the Dockerfile.
+#
+# Why this file exists: on 2026-12-10 Railway's default builder (Railpack)
+# analysed `main`, found no start script and no lockfile, and gave up with
+# "could not determine how to build the app" — a red build and a fallback 404 on
+# the public domain. The service is a Dockerfile, not a language app, and saying
+# so in the repo is the difference between "works when nobody touches the
+# dashboard" and "works until someone recreates the service".
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+# The Dockerfile's CMD is the same command; stated here too so a dashboard
+# override cannot drift silently.
+startCommand = "python3 -m webapp"
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+
+# Deliberately ONE replica.
+# The per-IP rate-limit bucket and the results cache are process memory by
+# design (ADR 0001): more replicas silently multiply the advertised limit and
+# split the cache, and neither failure is visible from the outside.
+numReplicas = 1
