@@ -1,12 +1,30 @@
-# Railway build/deploy config — committed so the platform does not have to be
-# told by hand what this repo is. Keep in sync with the Dockerfile.
+# Railway build/deploy config — a committed record of what this service must
+# run as, and the drift pin for it. Keep in sync with the Dockerfile.
 #
-# Why this file exists: on 2026-12-10 Railway's default builder (Railpack)
-# analysed `main`, found no start script and no lockfile, and gave up with
-# "could not determine how to build the app" — a red build and a fallback 404 on
-# the public domain. The service is a Dockerfile, not a language app, and saying
-# so in the repo is the difference between "works when nobody touches the
-# dashboard" and "works until someone recreates the service".
+# Status (2026-12-10): this file does NOT configure the Railway service.
+# Railway has deprecated Config as Code (`railway.toml` / `railway.json`) in
+# favour of project-level Infrastructure as Code (`.railway/railway.ts`).
+# Existing files keep being read only until 2027-01-01, and services created
+# from 2026-12-10 — ours — cannot opt into Config as Code at all. So the live
+# settings are the dashboard's, a human carries the four values below across,
+# and this file exists so the intended settings live in the repo, are tested
+# against the Dockerfile in tests/test_deploy_config.py, and cannot drift
+# without someone noticing. A 2027 reader should not be told the repo alone
+# deploys the service.
+#
+# Why the build needed rescuing: Railway's default builder (Railpack) analysed
+# `main`, found no start script and no lockfile, and gave up with "could not
+# determine how to build the app" — a red build and a fallback 404 on the
+# public domain. `main` gained a Dockerfile at 16:53:35Z on 2026-12-10 when #7
+# merged, and Railway documents that it always builds with a Dockerfile it
+# finds, so landing the Dockerfile is what fixed the build. The `builder` pin
+# below is belt-and-braces for this record's sake, not the fix.
+#
+# Follow-up, not blocking: migrate to `.railway/railway.ts` (`railway config
+# migrate`) to make the config authoritative again. That needs the Railway CLI
+# with an authenticated token — Sam's lane — plus a shape call from Architect.
+# Until then the dashboard is the source of truth and the README runbook says
+# so.
 
 [build]
 builder = "DOCKERFILE"

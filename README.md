@@ -234,29 +234,48 @@ start = its `CMD`), with `GITHUB_TOKEN` set in the service environment — never
 in the repo. `avail.brinwold.com` is the custom domain. Hosting, DNS and env
 vars belong to Sam, per the plan's "Infra for Sam" block on issue #5.
 
-`railway.toml` is committed so the platform is told what this repo is instead of
-being asked to guess:
+`railway.toml` is committed as the record of what this service must run as and
+the drift pin for it — **not** as the thing that configures Railway. Railway has
+deprecated Config as Code: existing `railway.toml`/`railway.json` files keep
+being read only until 2027-01-01, and services created from 2026-12-10 — ours —
+cannot opt into it at all. The live settings are the dashboard's; whoever wires
+or edits the service carries them across by hand. The file earns its place by
+stating them in the repo, where the tests hold them against the `Dockerfile`:
 
-| setting | value | why it is in the file |
+| setting | value | why the value is this |
 |---|---|---|
-| builder | `DOCKERFILE` | Railpack autodetected a language app and failed: "could not determine how to build the app" (2026-12-10) |
-| start | `python3 -m webapp` | identical to the image `CMD`, so a dashboard override cannot drift from the repo |
+| builder | `DOCKERFILE` | Railpack analysed `main`, found no start script and no lockfile, and failed: "could not determine how to build the app" (2026-12-10). The real unblock was `main` gaining a Dockerfile when #7 merged (16:53:35Z); Railway builds with a Dockerfile it finds, so this pin states the same fact rather than being the fix |
+| start | `python3 -m webapp` | identical to the image `CMD`; the dashboard must match it |
 | healthcheck | `GET /healthz` | the same path the container's own `HEALTHCHECK` uses |
 | replicas | **1** | the rate bucket and the results cache are process memory (ADR 0001). A second replica silently multiplies the advertised limit and splits the cache, and neither shows up from outside |
 
-Runbook, one line per field, for whoever wires the service:
+Runbook, one line per field, for whoever wires the service. Because Config as
+Code is deprecated, these go into the Railway dashboard by hand, not taken from
+the file:
 
 ```console
 repo     Brinwold/availability, branch main
 build    Dockerfile at the repo root (no build command, no install step)
 start    python3 -m webapp
-port     8080
+port     8080  (Railway injects PORT; the app defaults to 8080 locally)
 health   /healthz
 env      GITHUB_TOKEN  classic PAT, no scopes. Optional, but the GitHub column
                        degrades to `error` at 60 req/h without it
+         defaults: AVAIL_HOST=0.0.0.0, AVAIL_RATE_CAPACITY=20,
+         AVAIL_RATE_REFILL_PER_MIN=10, AVAIL_MAX_CONCURRENT_CHECKS=8
+         — every variable the service reads is in `.env.example`
+replicas 1  required (ADR 0001): a second replica splits the in-memory bucket
+            and cache and silently multiplies the advertised limit
 domain   avail.brinwold.com  CNAME to Railway, DNS-only (grey cloud) so Railway
                              terminates TLS and the app sees real client IPs
 ```
+
+Until we migrate to `.railway/railway.ts` (project-level IaC via `railway config
+migrate`; needs the Railway CLI with an authenticated token — Sam's lane — plus
+an Architect shape call), all four live-service values have to be set in the
+dashboard by hand. The deployment details page marks values that came from a
+config file with a file icon: if ours shows none, the file is a record only,
+which is the expected state today.
 
 ## Tests
 
